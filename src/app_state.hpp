@@ -7,7 +7,7 @@
 #include <vector>
 
 #ifndef YT_CPP_VERSION
-#define YT_CPP_VERSION "0.4.0"
+#define YT_CPP_VERSION "0.4.1"
 #endif
 
 #ifndef YT_CPP_REPO

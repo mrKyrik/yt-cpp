@@ -1,8 +1,8 @@
 @echo off
 setlocal
-echo Building yt-cpp 0.4.0 with g++...
+echo Building yt-cpp 0.4.1 with g++...
 g++ -std=c++17 -O2 -Wall -Wextra -Isrc ^
-    -DYT_CPP_VERSION=\"0.4.0\" -DYT_CPP_REPO=\"mrKyrik/yt-cpp\" ^
+    -DYT_CPP_VERSION=\"0.4.1\" -DYT_CPP_REPO=\"mrKyrik/yt-cpp\" ^
     src\app_state.cpp ^
     src\audio.cpp ^
     src\auth.cpp ^

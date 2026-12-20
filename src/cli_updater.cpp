@@ -173,16 +173,49 @@ HttpResult winhttp_get(const std::string& url, const wchar_t* extra_headers,
 }
 
 std::string find_asset_download_url(const std::string& json, const std::string& asset_name) {
-    std::string needle = "\"name\":\"" + asset_name + "\"";
-    std::string needle_sp = "\"name\": \"" + asset_name + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) pos = json.find(needle_sp);
+    // Walk the top-level "assets" array with proper brace-depth parsing so nested objects
+    // like "uploader":{...} never prematurely terminate the asset slice.
+    size_t pos = json.find("\"assets\"");
     if (pos == std::string::npos) return "";
+    pos = json.find('[', pos);
+    if (pos == std::string::npos) return "";
+    ++pos;
 
-    size_t end_obj = json.find('}', pos);
-    if (end_obj == std::string::npos) end_obj = json.size();
-    std::string slice = json.substr(pos, end_obj - pos);
-    return extract_json_field_str(slice, "browser_download_url");
+    while (pos < json.size()) {
+        skip_ws(json, pos);
+        if (pos >= json.size() || json[pos] == ']') break;
+        if (json[pos] == ',') { ++pos; continue; }
+        if (json[pos] != '{') { skip_json_value(json, pos); continue; }
+
+        size_t obj_start = pos;
+        skip_json_value(json, pos);
+        std::string obj = json.substr(obj_start, pos - obj_start);
+
+        std::string name;
+        std::string dl_url;
+        size_t i = 1;
+        while (i < obj.size()) {
+            skip_ws(obj, i);
+            if (i >= obj.size() || obj[i] == '}') break;
+            if (obj[i] == ',') { ++i; continue; }
+            std::string key;
+            if (!read_json_string(obj, i, key)) break;
+            skip_ws(obj, i);
+            if (i < obj.size() && obj[i] == ':') ++i;
+            skip_ws(obj, i);
+            if (key == "name") {
+                read_json_string(obj, i, name);
+            } else if (key == "browser_download_url") {
+                read_json_string(obj, i, dl_url);
+            } else {
+                skip_json_value(obj, i);
+            }
+        }
+        if (name == asset_name && !dl_url.empty()) {
+            return dl_url;
+        }
+    }
+    return "";
 }
 
 std::string compute_file_sha256_hex(const std::wstring& path_w) {
