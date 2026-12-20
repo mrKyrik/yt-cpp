@@ -1,88 +1,163 @@
 # yt-cpp
 
-A fast, zero-dependency (C++ side) Windows terminal client for **YouTube** and **YouTube Music**. It renders TrueColor ASCII/silhouette video directly in the console, displays high-resolution half-block (`▀`) album covers using WinHTTP + WIC + GDI, supports instant audio playback with background prefetching, and includes a built-in download manager.
+A fast Windows terminal client and CLI wrapper for **YouTube**, **YouTube Music**, and **any `yt-dlp`-supported site** (Vimeo, Twitch, X/Twitter, SoundCloud, TikTok, direct `.mp4`/`.m3u8` links, and more).
+
+It renders TrueColor ASCII/silhouette video directly in the console, displays high-resolution half-block (`▀`) album covers using WinHTTP + WIC + GDI, supports instant audio playback with background prefetching, includes a built-in download manager, and supports full `yt-dlp` parameter pass-through and self-updates from GitHub Releases.
+
+---
+
+## Quick Install (Windows PowerShell)
+
+Install the latest standalone release binary to `%LOCALAPPDATA%\yt-cpp\bin` and add it to your User `PATH`:
+
+```powershell
+irm https://raw.githubusercontent.com/mrKyrik/yt-cpp/main/install.ps1 | iex
+```
+
+Open a new terminal and verify:
+
+```powershell
+yt-cpp -v
+```
+
+Update anytime from GitHub Releases (SHA-256 verified):
+
+```powershell
+yt-cpp -u
+# or: yt-cpp --update
+```
+
+To uninstall:
+
+```powershell
+irm https://raw.githubusercontent.com/mrKyrik/yt-cpp/main/uninstall.ps1 | iex
+```
 
 ---
 
 ## Features
 
-- **Two Modes**
-  - **Video mode** (default): Recommended feed (`:ytrec`), Liked Videos (`:ytfav`), Watch Later (`:ytwatchlater`), Radio, Search, and full-screen TrueColor silhouette video playback at 30 FPS.
-  - **Music mode** (`yt-cpp.exe --music` / `-m` / `music`): Personalized YouTube Music Mix interleaved with your own playlists, Liked Music (`LM`), Radio (`RDAMVM`), Search, and Audio + dynamic album cover mode.
+- **Full CLI & TUI Workflow**
+  - Direct playback from any YouTube URL/ID, any `yt-dlp`-supported site URL, or direct media link (`.mp4`, `.m3u8`, `.webm`, `.mp3`, etc.).
+  - Direct download panel (`-d <url>`) or headless terminal download (`-d <url> -f <preset|selector> --now`).
+  - Read-only version & dependency check (`-v` / `--version`) and atomic SHA-256-verified self-updater (`-u` / `--update`).
+  - Full `yt-dlp` inspection compatibility (`-F`/`--list-formats`, `-j`/`--dump-json`, raw `-f` format selectors, and `-- <args...>` pass-through).
+- **Multi-Site & Custom Cookie Support**
+  - Pass `--cookies <path>` (Netscape format) or `--cookies-from-browser <browser[:profile]>` (e.g. `firefox`, `chrome:Profile 1`, `edge`, `brave`) for **any** platform.
+  - Non-YouTube URLs bypass YouTube-specific `player_client` options automatically.
+- **Two Interactive Modes**
+  - **Video mode** (default): Recommended (`:ytrec`), Liked Videos (`:ytfav`), Watch Later (`:ytwatchlater`), Radio, Search, and full-screen TrueColor silhouette video playback at 30 FPS.
+  - **Music mode** (`yt-cpp -m`): Personalized YouTube Music Mix interleaved with your playlists, Liked Music (`LM`), Radio (`RDAMVM`), Search, and Audio + dynamic album cover mode.
 - **Persistent Google Sign-in**
-  - Built-in **Google Pop-up login** using an installed Chromium browser (Edge, Brave, or Chrome) over a pure C++ Winsock2 HTTP/WebSocket Chrome DevTools Protocol (CDP) client.
-  - Automatic background headless cookie refresh every 18 minutes (stored locally in `yt_cpp_cookies.txt` and `yt_cpp_profile/`).
-  - Also supports Firefox browser cookies, a manual Netscape `cookies.txt` path, or Guest mode.
+  - Built-in **Google Pop-up login** using Edge, Brave, or Chrome over a pure C++ Winsock2 HTTP/WebSocket Chrome DevTools Protocol (CDP) client.
+  - Stores cookies/profile in `%LOCALAPPDATA%\yt-cpp\` (auto-refreshed every 18 minutes in the background).
 - **Low-Latency Playback & Prefetching**
-  - Persistent Python `yt-dlp` worker process over stdin/stdout JSON-line pipes (avoids Python startup overhead on every query).
-  - Background prefetcher resolves track `+1` immediately and track `+2` in the final 30 seconds, prebuffering **5 seconds of PCM audio** and the **first video frame** in RAM for instant transitions.
-  - Real-time audio engine with smooth fade-in/fade-out, live volume/mute control, and optional dynamic `libmpv-2.dll` / `mpv-2.dll` support (falls back cleanly to `ffmpeg` + Windows `waveOut`).
+  - Persistent Python `yt-dlp` IPC worker supporting `yt_dlp.parse_options(...)` for arbitrary flags.
+  - Background prefetcher resolves track `+1` immediately and track `+2` in the final 30 seconds, prebuffering **5 seconds of PCM audio** and the **first video frame** in RAM.
+  - Real-time audio engine with fade-in/out, volume/mute, and optional dynamic `libmpv-2.dll` / `mpv-2.dll` support (`ffmpeg` + Windows `waveOut` fallback).
 - **Native Thumbnail & Typography Pipeline**
-  - Downloads cover art via persistent **WinHTTP**, decodes/scales via **WIC**, and renders crisp half-block (`▀`) graphics in the terminal (zero extra `ffmpeg` subprocesses for covers).
-  - Renders oversized anti-aliased track titles with **GDI** on high-resolution terminals inside the queue overlay.
-- **Interactive Queue & Adaptive OSD**
-  - 3-tier dynamically scaled volume bar, playback timeline, and animated `±5s` seek indicators.
-  - Queue overlay (`L`) with track jumping, deletion, and reordering (`T` or `Shift+↑/↓`).
-- **Background Downloader**
-  - Press `D` from the main list or during playback to queue downloads into `downloads/`.
-  - Presets: MP3 320 kbps, MP3 192 kbps, M4A/AAC, FLAC, 1080p MP4, 720p MP4, 480p MP4, and Best Available MP4.
+  - WinHTTP + WIC cover art rendering (`▀` half-blocks) and GDI anti-aliased big titles in the queue overlay.
 
 ---
 
 ## Requirements
 
-- **OS:** Windows 10 / 11 (uses Winsock2, WinHTTP, WIC, GDI, `waveOut`, and VT100 console sequences)
-- **Terminal:** Windows Terminal (recommended) or any console supporting 24-bit TrueColor, UTF-8, and synchronized output (`?2026h`/`?2026l`)
-- **Compiler:** MinGW-w64 `g++` (C++17) or MSVC (Visual Studio 2019+)
+- **OS:** Windows 10 / 11
+- **Terminal:** Windows Terminal (recommended) or any VT100 console supporting 24-bit TrueColor and UTF-8
 - **Runtime Tools:**
-  - `python` on `PATH` with [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) installed (`pip install yt-dlp`)
-  - `ffmpeg` on `PATH` (for video/audio decoding and download conversion)
-  - Optional: `libmpv-2.dll` or `mpv-2.dll` in the working directory or `PATH` for fast `libmpv` seeking
+  - `python` on `PATH` with [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (`pip install -U yt-dlp`)
+  - `ffmpeg` on `PATH`
+  - Optional: `libmpv-2.dll` or `mpv-2.dll` for fast `libmpv` seeking
   - Optional: Microsoft Edge, Brave, or Google Chrome (for Google Pop-up sign-in)
 
----
-
-## Build
-
-### Option 1: CMake (Ninja / MinGW / MSVC)
+Check your setup anytime with:
 
 ```powershell
-cmake -B build -G Ninja
-cmake --build build
-```
-
-The executable is placed at `build/yt-cpp.exe`.
-
-### Option 2: `build.bat` (MinGW `g++`)
-
-```powershell
-.\build.bat
-```
-
-### Option 3: `make` (MSYS2 / MinGW)
-
-```bash
-make
+yt-cpp --check-deps
 ```
 
 ---
 
-## Usage
+## CLI Reference
 
-```powershell
-# Video mode
-.\yt-cpp.exe
-
-# Music mode
-.\yt-cpp.exe --music
-# (also accepts -m or music)
+```text
+yt-cpp [OPTIONS] [URL|VIDEO_ID] [-- <extra yt-dlp args>]
 ```
 
-> **Note:** On first Google Pop-up sign-in, `yt-cpp` creates `yt_cpp_cookies.txt` and `yt_cpp_profile/` in the current working directory. Both are listed in `.gitignore` so personal credentials are never committed.
+### General
+| Flag | Description |
+|---|---|
+| `-h`, `--help` | Show help message and examples |
+| `-v`, `--version` | Show installed version, dependency versions, and latest GitHub Release (read-only) |
+| `-u`, `--update` | Download, SHA-256 verify, and install the latest GitHub Release |
+| `--check-deps` | Check `python`, `yt-dlp`, `ffmpeg`, `libmpv`, and Chromium availability |
+
+### Playback & Browsing
+| Flag | Description |
+|---|---|
+| `-m`, `--music` | Launch in YouTube Music mode |
+| `--url <url\|id>` | Play any YouTube/yt-dlp URL, video ID, or direct media URL (also positional) |
+| `-a`, `--audio` | Play in Audio + Cover mode (or default to audio preset with `-d`) |
+| `-s`, `--search <query>` | Launch directly into search results |
+| `--radio <url\|id>` | Start radio feed from a YouTube video URL/ID |
+
+### Download & Inspection
+| Flag | Description |
+|---|---|
+| `-d`, `--download <url\|id>` | Open the interactive download panel directly for a URL/video ID |
+| `-f`, `--format <preset\|selector>` | Preset (`mp3-320`, `mp3-192`, `m4a`, `flac`, `1080p`, `720p`, `480p`, `best`) or raw `yt-dlp` format selector |
+| `--now` | With `-d`, download directly in the terminal (no TUI) and exit |
+| `-o`, `--output <dir>` | Output directory for downloads (default: `./downloads`) |
+| `-F`, `--list-formats` | Run `yt-dlp -F` for the target URL and exit |
+| `-j`, `--dump-json` | Run `yt-dlp -j` for the target URL and exit |
+
+### Authentication & Multi-Site Pass-Through
+| Flag | Description |
+|---|---|
+| `--cookies <path>` | Use a Netscape `cookies.txt` file for **any** platform (skips login screen) |
+| `--cookies-from-browser <spec>` | Read cookies from a browser (e.g. `firefox`, `chrome`, `chrome:Profile 1`, `edge`, `brave`) |
+| `--guest` | Skip login screen and start in Guest mode |
+| `--proxy <url>` | Forward `--proxy` to `yt-dlp` (HTTP / SOCKS5) |
+| `--referer <url>` | Forward `--referer` header to `yt-dlp` |
+| `--user-agent <ua>` | Forward `--user-agent` header to `yt-dlp` |
+| `--add-header <K:V>` | Add a custom HTTP header (repeatable) |
+| `--limit-rate <rate>` | Forward `--limit-rate` to `yt-dlp` (e.g. `2M`, `500K`) |
+| `--write-subs` | Enable subtitle download |
+| `--sub-langs <langs>` | Subtitle language codes (e.g. `en,tr`) |
+| `--ytdlp-arg <arg>` | Pass a raw extra argument to `yt-dlp` (repeatable) |
+| `-- <args...>` | Forward all remaining arguments verbatim to `yt-dlp` |
+
+### Examples
+
+```powershell
+# Interactive YouTube / YouTube Music
+yt-cpp
+yt-cpp -m
+
+# Play a YouTube video or audio+cover directly
+yt-cpp "https://youtu.be/dQw4w9WgXcQ"
+yt-cpp "https://youtu.be/dQw4w9WgXcQ" -a
+
+# Open download panel or download immediately in terminal
+yt-cpp -d "https://youtu.be/dQw4w9WgXcQ"
+yt-cpp -d dQw4w9WgXcQ -f mp3-320 --now -o "C:\Music"
+
+# Non-YouTube site with custom cookies and extra yt-dlp flags
+yt-cpp --cookies "C:\cookies\vimeo.txt" "https://vimeo.com/123456789"
+yt-cpp --cookies-from-browser firefox "https://example.com/video" -- --proxy socks5://127.0.0.1:1080 --geo-bypass
+
+# Inspect formats / metadata JSON (yt-dlp style)
+yt-cpp -F "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+yt-cpp -j "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+# Check version / update
+yt-cpp -v
+yt-cpp -u
+```
 
 ---
 
-## Keyboard Shortcuts
+## Keyboard Shortcuts (TUI)
 
 ### Main Feed Browser
 | Key | Action |
@@ -99,7 +174,7 @@ make
 | `L` | Switch account / back to login screen |
 | `Q` | Quit |
 
-### During Playback (Video & Audio Modes)
+### During Playback
 | Key | Action |
 |---|---|
 | `Space` / `K` | Pause / Resume |
@@ -114,15 +189,31 @@ make
 | `Tab` / `I` | Show playback timeline OSD |
 | `Q` / `ESC` | Stop playback and return to list |
 
-### Queue Overlay (`L`)
-| Key | Action |
-|---|---|
-| `↑` / `↓` or `W` / `S` | Navigate queue |
-| `Enter` | Jump to selected track |
-| `T` | Toggle Move mode (`↑`/`↓` moves track, `T`/`Enter` drops) |
-| `Shift+↑` / `Shift+↓` | Move selected track immediately |
-| `X` / `Del` / `Backspace` | Remove selected track from queue |
-| `L` / `ESC` | Close queue overlay |
+---
+
+## Build from Source
+
+### CMake + MSVC (Standalone Release Binary)
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DYT_CPP_STATIC_CRT=ON
+cmake --build build --config Release
+```
+
+### CMake + Ninja (MinGW)
+
+```powershell
+cmake -S . -B build -G Ninja
+cmake --build build
+```
+
+### `build.bat` / `make`
+
+```powershell
+.\build.bat
+# or
+make
+```
 
 ---
 
@@ -130,49 +221,32 @@ make
 
 ```text
 yt-cpp/
+├── .github/workflows/release.yml # Builds standalone MSVC yt-cpp.exe & SHA256SUMS on v* tags
+├── install.ps1                   # One-line GitHub Release installer
+├── uninstall.ps1                 # Clean uninstaller (+ optional -RemoveData)
 ├── CMakeLists.txt
 ├── Makefile
 ├── build.bat
 ├── .gitignore
 ├── README.md
 └── src/
-    ├── platform.hpp        # Ordered Win32 / Winsock2 / WinHTTP / WIC / GDI includes
-    ├── app_state.hpp/.cpp  # Shared globals, constants, console handler, VideoItem model
-    ├── utils.hpp/.cpp      # Terminal size, UTF-8 helpers, formatting, URL upgrades
-    ├── net_cdp.hpp/.cpp    # Winsock2 HTTP & WebSocket client for Chrome DevTools Protocol
-    ├── json_cookies.hpp/.cpp # JSON parser, Netscape cookie serializer, Chromium locator
-    ├── process.hpp/.cpp    # Win32 pipe-based subprocess launcher and cleanup
-    ├── winhttp_wic.hpp/.cpp # WinHTTP pool, WIC decoder/scaler, GDI big text, ThumbManager
-    ├── auth.hpp/.cpp       # Pop-up Google login flow and background cookie refresher
-    ├── ytdlp_worker.hpp/.cpp # Persistent Python yt-dlp IPC worker, feeds & stream resolver
-    ├── prefetch.hpp/.cpp   # Background +1/+2 prefetch and 5s PCM/first-frame RAM cache
-    ├── audio.hpp/.cpp      # Duration parser, dynamic libmpv loader, waveOut PCM player
-    ├── input_hud.hpp/.cpp  # Input polling, adaptive 3-tier OSD, animated loading screen
-    ├── queue.hpp/.cpp      # PlaybackContext, QueueUiState, interactive queue overlay
-    ├── downloader.hpp/.cpp # Download presets, background worker thread, download panel
-    ├── player.hpp/.cpp     # TrueColor silhouette video player and audio+cover player
-    ├── tui.hpp/.cpp        # Keyboard helpers, login screen, preview panel, async feed task
-    └── main.cpp            # Entry point, CLI flags, main event loop, clean shutdown
+    ├── platform.hpp              # Ordered Win32 / Winsock2 / WinHTTP / WIC / GDI includes
+    ├── app_state.hpp/.cpp        # Version, global paths, extra yt-dlp args, VideoItem model
+    ├── cli.hpp/.cpp              # CLI flag parser, help text, URL/ID classifier
+    ├── cli_updater.hpp/.cpp      # Dependency checker, GitHub release check, SHA-256 self-updater
+    ├── utils.hpp/.cpp            # Terminal size, UTF-8 helpers, formatting, URL upgrades
+    ├── net_cdp.hpp/.cpp          # Winsock2 HTTP & WebSocket client for CDP
+    ├── json_cookies.hpp/.cpp     # JSON parser, Netscape cookie serializer, Chromium locator
+    ├── process.hpp/.cpp          # Win32 pipe-based subprocess launcher and cleanup
+    ├── winhttp_wic.hpp/.cpp      # WinHTTP pool, WIC decoder/scaler, GDI big text, ThumbManager
+    ├── auth.hpp/.cpp             # Pop-up Google login flow and background cookie refresher
+    ├── ytdlp_worker.hpp/.cpp     # Persistent Python yt-dlp worker (fetch/meta/resolve + extra args)
+    ├── prefetch.hpp/.cpp         # Background +1/+2 prefetch and 5s PCM/first-frame RAM cache
+    ├── audio.hpp/.cpp            # Duration parser, dynamic libmpv loader, waveOut PCM player
+    ├── input_hud.hpp/.cpp        # Input polling, adaptive 3-tier OSD, animated loading screen
+    ├── queue.hpp/.cpp            # PlaybackContext, QueueUiState, interactive queue overlay
+    ├── downloader.hpp/.cpp       # Download presets, background worker, CLI --now mode, panel UI
+    ├── player.hpp/.cpp           # TrueColor silhouette video player and audio+cover player
+    ├── tui.hpp/.cpp              # Keyboard helpers, login screen, preview panel, async feed task
+    └── main.cpp                  # CLI dispatch, direct playback/download, main event loop
 ```
-
----
-
-## Architecture Overview
-
-```text
-main.cpp
- ├── auth / net_cdp / json_cookies  ──▶ Chromium (CDP) ──▶ yt_cpp_cookies.txt
- ├── ytdlp_worker (pipe IPC)        ──▶ python -u yt_cpp_worker.py (yt_dlp)
- ├── winhttp_wic                    ──▶ WinHTTP ──▶ WIC ──▶ Half-Block (▀) cache
- ├── prefetch                       ──▶ ffmpeg (5s PCM + first RGB frame in RAM)
- ├── player / audio                 ──▶ libmpv (optional) or ffmpeg + waveOut
- └── downloader                     ──▶ python -m yt_dlp ──▶ downloads/
-```
-
----
-
-## Notes
-
-- This project is intended for personal terminal playback on Windows.
-- `yt_cpp_cookies.txt`, `yt_cpp_profile/`, and `downloads/` are excluded by `.gitignore` — always double-check `git status` before pushing.
-- If you previously used older single-file builds (`yt_siluet_v3.cpp`), remove the duplicate `AsyncResolveState` / `read_exact_interruptible` definitions that existed there — they have already been cleaned up in this modular codebase.

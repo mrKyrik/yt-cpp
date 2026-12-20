@@ -1,6 +1,8 @@
 CXX      := g++
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Isrc
-LDFLAGS  := -lws2_32 -lwinhttp -lwindowscodecs -lole32 -lgdi32 -lwinmm
+VERSION  := 0.3.0
+REPO     := mrKyrik/yt-cpp
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Isrc -DYT_CPP_VERSION=\"$(VERSION)\" -DYT_CPP_REPO=\"$(REPO)\"
+LDFLAGS  := -lws2_32 -lwinhttp -lwindowscodecs -lole32 -lgdi32 -lwinmm -lbcrypt
 TARGET   := yt-cpp.exe
 
 SRCS := $(wildcard src/*.cpp)

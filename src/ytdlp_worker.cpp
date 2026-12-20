@@ -28,9 +28,21 @@ bool PersistentYtDlpWorker::ensure_started() {
         "  i=0\n"
         "  while i<len(toks):\n"
         "    if toks[i]=='--cookies' and i+1<len(toks): opts['cookiefile']=toks[i+1]; i+=2\n"
-        "    elif toks[i]=='--cookies-from-browser' and i+1<len(toks): opts['cookiesfrombrowser']=(toks[i+1],); i+=2\n"
+        "    elif toks[i]=='--cookies-from-browser' and i+1<len(toks):\n"
+        "      spec=toks[i+1]\n"
+        "      opts['cookiesfrombrowser']=tuple(spec.split(':', 1)) if ':' in spec else (spec,)\n"
+        "      i+=2\n"
         "    else: i+=1\n"
         "  return opts\n"
+        "def parse_extra(args):\n"
+        "  if not args: return {}\n"
+        "  try:\n"
+        "    _, _, _, ydl_opts = yt_dlp.parse_options(args)\n"
+        "    for k in ('quiet','no_warnings','ignoreerrors','logger','outtmpl','progress_hooks','postprocessors'):\n"
+        "      ydl_opts.pop(k, None)\n"
+        "    return ydl_opts\n"
+        "  except Exception:\n"
+        "    return {}\n"
         "def fmt_dur(e):\n"
         "  ds=e.get('duration_string') or ''\n"
         "  if ds: return str(ds)\n"
@@ -46,7 +58,8 @@ bool PersistentYtDlpWorker::ensure_started() {
         "    req=json.loads(raw)\n"
         "    op=req.get('op')\n"
         "    log=ErrLog()\n"
-        "    opts={'quiet':True,'no_warnings':True,'ignoreerrors':True,'socket_timeout':8,'logger':log}\n"
+        "    opts={'quiet':True,'no_warnings':True,'ignoreerrors':True,'socket_timeout':10,'logger':log}\n"
+        "    opts.update(parse_extra(req.get('extra_args',[])))\n"
         "    opts.update(parse_auth(req.get('auth_flag','')))\n"
         "    if op=='fetch':\n"
         "      lim=req.get('limit',25)\n"
@@ -62,15 +75,37 @@ bool PersistentYtDlpWorker::ensure_started() {
         "        if not e or not e.get('id'): continue\n"
         "        th=e.get('thumbnail') or ''\n"
         "        if not th and e.get('thumbnails'): th=e['thumbnails'][-1].get('url','')\n"
-        "        out.append([str(e.get('id','')),str(e.get('title') or '(Untitled)'),str(e.get('channel') or e.get('uploader') or 'YouTube'),fmt_dur(e),str(e.get('ie_key') or ''),str(th)])\n"
+        "        out.append([str(e.get('id','')),str(e.get('title') or '(Untitled)'),str(e.get('channel') or e.get('uploader') or e.get('extractor') or 'Media'),fmt_dur(e),str(e.get('ie_key') or ''),str(th)])\n"
         "      if not out and log.last:\n"
         "        print(json.dumps({'ok':False,'err':log.last},ensure_ascii=False),flush=True)\n"
         "      else:\n"
         "        print(json.dumps({'ok':True,'items':out},ensure_ascii=False),flush=True)\n"
+        "    elif op=='meta':\n"
+        "      opts['noplaylist']=True\n"
+        "      with yt_dlp.YoutubeDL(opts) as ydl:\n"
+        "        ydl.save_cookies=lambda: None\n"
+        "        info=ydl.extract_info(req['url'], download=False)\n"
+        "      if isinstance(info,dict):\n"
+        "        th=info.get('thumbnail') or ''\n"
+        "        if not th and info.get('thumbnails'): th=info['thumbnails'][-1].get('url','')\n"
+        "        item={\n"
+        "          'ok':True,\n"
+        "          'id':str(info.get('id') or ''),\n"
+        "          'title':str(info.get('title') or req['url']),\n"
+        "          'channel':str(info.get('channel') or info.get('uploader') or info.get('extractor') or 'Media'),\n"
+        "          'duration':fmt_dur(info),\n"
+        "          'thumbnail':str(th),\n"
+        "          'webpage_url':str(info.get('webpage_url') or req['url']),\n"
+        "          'extractor':str(info.get('extractor_key') or '')\n"
+        "        }\n"
+        "        print(json.dumps(item,ensure_ascii=False),flush=True)\n"
+        "      else:\n"
+        "        print(json.dumps({'ok':False,'err':log.last or 'Could not extract metadata'},ensure_ascii=False),flush=True)\n"
         "    elif op=='resolve':\n"
         "      ao=req.get('audio_only',False)\n"
         "      opts['noplaylist']=True\n"
-        "      opts['format']='ba[ext=m4a]/ba/b[height<=360]/b[height<=480]/b/best' if ao else 'bv[height<=360]+ba[ext=m4a]/bv[height<=360]+ba/bv[height<=480]+ba[ext=m4a]/bv[height<=480]+ba/bv+ba/b[height<=480]/b/best'\n"
+        "      if 'format' not in opts:\n"
+        "        opts['format']='ba[ext=m4a]/ba/b[height<=360]/b[height<=480]/b/best' if ao else 'bv[height<=360]+ba[ext=m4a]/bv[height<=360]+ba/bv[height<=480]+ba[ext=m4a]/bv[height<=480]+ba/bv+ba/b[height<=480]/b/best'\n"
         "      if req.get('player_client'): opts['extractor_args']={'youtube':{'player_client':req['player_client']}}\n"
         "      with yt_dlp.YoutubeDL(opts) as ydl:\n"
         "        ydl.save_cookies=lambda: None\n"
@@ -110,6 +145,19 @@ std::string PersistentYtDlpWorker::json_escape(const std::string& s) {
     return o;
 }
 
+std::string PersistentYtDlpWorker::build_extra_args_json() {
+    if (g_extra_ytdlp_args.empty()) return "[]";
+    std::string o = "[";
+    for (size_t i = 0; i < g_extra_ytdlp_args.size(); ++i) {
+        if (i > 0) o.push_back(',');
+        o.push_back('"');
+        o.append(json_escape(g_extra_ytdlp_args[i]));
+        o.push_back('"');
+    }
+    o.push_back(']');
+    return o;
+}
+
 std::string PersistentYtDlpWorker::send_and_recv(const std::string& json_line) {
     std::lock_guard<std::mutex> lk(mtx);
     if (!ensure_started()) return "";
@@ -144,17 +192,78 @@ void PersistentYtDlpWorker::shutdown() {
 
 std::string PersistentYtDlpWorker::fetch_raw(const std::string& auth_flag, const std::string& target, int limit) {
     std::string req = "{\"op\":\"fetch\",\"auth_flag\":\"" + json_escape(auth_flag) +
-                      "\",\"target\":\"" + json_escape(target) + "\",\"limit\":" + std::to_string(limit) + "}";
+                      "\",\"target\":\"" + json_escape(target) +
+                      "\",\"limit\":" + std::to_string(limit) +
+                      ",\"extra_args\":" + build_extra_args_json() + "}";
+    return send_and_recv(req);
+}
+
+std::string PersistentYtDlpWorker::meta_raw(const std::string& auth_flag, const std::string& url) {
+    std::string req = "{\"op\":\"meta\",\"auth_flag\":\"" + json_escape(auth_flag) +
+                      "\",\"url\":\"" + json_escape(url) +
+                      "\",\"extra_args\":" + build_extra_args_json() + "}";
     return send_and_recv(req);
 }
 
 std::string PersistentYtDlpWorker::resolve_raw(const std::string& auth_flag, const std::string& url, bool audio_only,
                                                const std::string& client_json) {
     std::string req = "{\"op\":\"resolve\",\"auth_flag\":\"" + json_escape(auth_flag) +
-                      "\",\"url\":\"" + json_escape(url) + "\",\"audio_only\":" + (audio_only ? "true" : "false");
+                      "\",\"url\":\"" + json_escape(url) +
+                      "\",\"audio_only\":" + (audio_only ? "true" : "false") +
+                      ",\"extra_args\":" + build_extra_args_json();
     if (!client_json.empty()) req += ",\"player_client\":" + client_json;
     req += "}";
     return send_and_recv(req);
+}
+
+bool fetch_video_metadata(const AuthConfig& auth, const std::string& url,
+                          VideoItem& out_item, std::string& err_msg) {
+    if (is_direct_media_url(url)) {
+        out_item.raw_url = url;
+        out_item.is_external = !is_youtube_url(url);
+        out_item.is_direct_media = true;
+        out_item.id = "direct_" + std::to_string(std::hash<std::string>{}(url) & 0xFFFFFF);
+        size_t slash = url.find_last_of('/');
+        size_t q = url.find_first_of("?#", slash == std::string::npos ? 0 : slash);
+        out_item.title = (slash != std::string::npos)
+                             ? url.substr(slash + 1, (q == std::string::npos ? url.size() : q) - slash - 1)
+                             : url;
+        if (out_item.title.empty()) out_item.title = url;
+        out_item.channel = "Direct Media";
+        out_item.duration = "LIVE";
+        err_msg.clear();
+        return true;
+    }
+
+    std::string resp = g_ytdlp.meta_raw(auth.ytdlp_flag, url);
+    if (resp.empty()) {
+        err_msg = "Failed to communicate with yt-dlp worker.";
+        return false;
+    }
+    if (resp.find("\"ok\":true") == std::string::npos && resp.find("\"ok\": true") == std::string::npos) {
+        err_msg = extract_json_field_str(resp, "err");
+        if (err_msg.empty()) err_msg = "Could not extract metadata for URL.";
+        return false;
+    }
+
+    std::string id = extract_json_field_str(resp, "id");
+    std::string webpage = extract_json_field_str(resp, "webpage_url");
+    std::string final_url = webpage.empty() ? url : webpage;
+    bool yt = is_youtube_url(final_url);
+
+    out_item.id = id.empty() ? ("ext_" + std::to_string(std::hash<std::string>{}(final_url) & 0xFFFFFF)) : id;
+    out_item.title = extract_json_field_str(resp, "title");
+    if (out_item.title.empty()) out_item.title = final_url;
+    out_item.channel = extract_json_field_str(resp, "channel");
+    if (out_item.channel.empty()) out_item.channel = yt ? "YouTube" : "Media";
+    out_item.duration = extract_json_field_str(resp, "duration");
+    if (out_item.duration.empty()) out_item.duration = "LIVE";
+    out_item.thumbnail = extract_json_field_str(resp, "thumbnail");
+    out_item.raw_url = yt ? "" : final_url;
+    out_item.is_external = !yt;
+    out_item.is_playlist = false;
+    err_msg.clear();
+    return true;
 }
 
 std::vector<VideoItem> fetch_videos_single(const AuthConfig& auth, const std::string& target,
@@ -358,6 +467,14 @@ std::vector<VideoItem> fetch_music_mix_feed(const AuthConfig& auth, int seed_off
 
 bool resolve_stream(const AuthConfig& auth, const std::string& url, bool audio_only,
                     std::string& video_src, std::string& audio_src, std::string& err_msg) {
+    // Direct media links (.mp4, .m3u8, .mp3, etc.) bypass yt-dlp completely.
+    if (is_direct_media_url(url)) {
+        video_src = audio_only ? "" : url;
+        audio_src = url;
+        err_msg.clear();
+        return true;
+    }
+
     auto parse_urls = [](const std::string& resp, std::vector<std::string>& out_urls) {
         size_t pos = resp.find("\"urls\"");
         if (pos == std::string::npos) return;
@@ -376,10 +493,13 @@ bool resolve_stream(const AuthConfig& auth, const std::string& url, bool audio_o
 
     std::vector<std::pair<std::string, std::string>> attempts;
     attempts.push_back({auth.ytdlp_flag, ""});
-    if (!auth.ytdlp_flag.empty()) {
-        attempts.push_back({auth.ytdlp_flag, "[\"tv\",\"web_safari\"]"});
+    // Only apply YouTube-specific player_client fallbacks for YouTube URLs.
+    if (is_youtube_url(url)) {
+        if (!auth.ytdlp_flag.empty()) {
+            attempts.push_back({auth.ytdlp_flag, "[\"tv\",\"web_safari\"]"});
+        }
+        attempts.push_back({"", "[\"android_vr\"]"});
     }
-    attempts.push_back({"", "[\"android_vr\"]"});
 
     std::string last_err;
     for (const auto& [aflag, client_json] : attempts) {

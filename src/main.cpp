@@ -1,9 +1,12 @@
 #include "app_state.hpp"
 #include "auth.hpp"
+#include "cli.hpp"
+#include "cli_updater.hpp"
 #include "downloader.hpp"
 #include "input_hud.hpp"
 #include "player.hpp"
 #include "prefetch.hpp"
+#include "process.hpp"
 #include "queue.hpp"
 #include "tui.hpp"
 #include "utils.hpp"
@@ -11,36 +14,243 @@
 #include "ytdlp_worker.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
-int main(int argc, char* argv[]) {
-    bool music_mode = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = to_lower_ascii(argv[i]);
-        if (arg == "music" || arg == "--music" || arg == "-m") {
-            music_mode = true;
+namespace {
+
+bool resolve_cli_auth(const CliOptions& opts, AuthConfig& out_auth, bool fallback_guest, std::string& out_err) {
+    out_err.clear();
+    if (!opts.cookies_file.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(utf8_to_wide(opts.cookies_file)), ec) || ec) {
+            out_err = "Cookie file not found: " + opts.cookies_file;
+            return false;
+        }
+        out_auth = {"cookies.txt", "--cookies \"" + sanitize_arg(opts.cookies_file) + "\"", true};
+        return true;
+    }
+    if (!opts.cookies_browser.empty()) {
+        out_auth = {"Browser (" + opts.cookies_browser + ")",
+                    "--cookies-from-browser \"" + sanitize_arg(opts.cookies_browser) + "\"", true};
+        return true;
+    }
+    if (opts.guest_mode) {
+        out_auth = {"Guest Mode", "", false};
+        return true;
+    }
+    std::error_code ec;
+    if (fallback_guest) {
+        std::filesystem::path cookie_p(utf8_to_wide(kSavedCookieFile));
+        if (std::filesystem::exists(cookie_p, ec) && !ec &&
+            std::filesystem::file_size(cookie_p, ec) > 200 && !ec) {
+            out_auth = {"Saved Session", "--cookies \"" + sanitize_arg(kSavedCookieFile) + "\"", true};
+        } else {
+            out_auth = {"Guest Mode", "", false};
+        }
+        return true;
+    }
+    return false;
+}
+
+int run_ytdlp_passthrough(const AuthConfig& auth, const std::string& url, const char* mode_flag) {
+    std::string extra = join_extra_ytdlp_args();
+    std::string cmd = "python -m yt_dlp " + std::string(mode_flag) + " --no-playlist " +
+                      auth.ytdlp_flag + (extra.empty() ? "" : (" " + extra)) +
+                      " \"" + sanitize_arg(url) + "\"";
+    PipeProcess pp = start_pipe_process(cmd, true, false, 65536);
+    if (!pp.ok) {
+        std::puts("Error: Could not launch python -m yt_dlp.");
+        return 1;
+    }
+    char buf[4096];
+    DWORD r = 0;
+    while (g_running && ReadFile(pp.hRead, buf, sizeof(buf), &r, nullptr) && r > 0) {
+        std::fwrite(buf, 1, r, stdout);
+    }
+    std::fflush(stdout);
+    DWORD code = 1;
+    if (g_running) {
+        WaitForSingleObject(pp.pi.hProcess, 10000);
+        GetExitCodeProcess(pp.pi.hProcess, &code);
+    }
+    kill_pipe_process(pp);
+    return (code == 0) ? 0 : 1;
+}
+
+struct AsyncMetaState {
+    AuthConfig auth;
+    std::string url;
+    VideoItem item;
+    std::string err;
+    std::atomic<bool> done{false};
+    std::atomic<bool> ok{false};
+};
+
+DWORD WINAPI async_meta_proc(LPVOID param) {
+    auto* sp = static_cast<std::shared_ptr<AsyncMetaState>*>(param);
+    auto st = *sp;
+    delete sp;
+    st->ok = fetch_video_metadata(st->auth, st->url, st->item, st->err);
+    st->done = true;
+    return 0;
+}
+
+bool fetch_meta_with_loader(const AuthConfig& auth, const std::string& url, bool music_mode,
+                            VideoItem& out_item, std::string& out_err) {
+    auto st = std::make_shared<AsyncMetaState>();
+    st->auth = auth;
+    st->url = url;
+    auto* heap_ptr = new std::shared_ptr<AsyncMetaState>(st);
+    HANDLE th = CreateThread(nullptr, 0, async_meta_proc, heap_ptr, 0, nullptr);
+    auto start_tp = std::chrono::steady_clock::now();
+
+    if (!th) {
+        delete heap_ptr;
+        return fetch_video_metadata(auth, url, out_item, out_err);
+    }
+    while (g_running && !st->done.load()) {
+        draw_animated_loader("FETCHING METADATA", url,
+                             "Account: " + auth.label,
+                             "Extracting info via yt-dlp...",
+                             music_mode, start_tp);
+        if (_kbhit()) {
+            int ch = _getch();
+            if (ch == 27 || ch == 'q' || ch == 'Q') {
+                CloseHandle(th);
+                out_err = "Canceled.";
+                return false;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+    }
+    CloseHandle(th);
+    if (!st->ok.load()) {
+        out_err = st->err;
+        return false;
+    }
+    out_item = std::move(st->item);
+    return true;
+}
+
+void run_standalone_download_panel(const AuthConfig& auth, const VideoItem& item,
+                                   bool music_mode, int initial_preset) {
+    DownloadUiState dl_ui;
+    dl_ui.open_for(item, music_mode, initial_preset);
+    bool need_redraw = true;
+    TermSize last_ts = get_term_size();
+
+    while (g_running && dl_ui.open) {
+        TermSize ts = get_term_size();
+        if (ts.cols != last_ts.cols || ts.rows != last_ts.rows) {
+            last_ts = ts;
+            need_redraw = true;
+        }
+        if (g_downloads.dirty.exchange(false)) need_redraw = true;
+
+        if (need_redraw) {
+            need_redraw = false;
+            std::string ui;
+            ui.reserve(16384);
+            ui.append("\x1b[?2026h\x1b[2J\x1b[H");
+            draw_download_panel(ui, ts.cols, ts.rows, dl_ui);
+            ui.append("\x1b[?2026l");
+            std::fwrite(ui.data(), 1, ui.size(), stdout);
+            std::fflush(stdout);
+        }
+
+        int key = read_key_timeout(60);
+        if (key == -1) continue;
+        const int n = static_cast<int>(get_download_presets().size());
+        if (key == 27 || key == 'q' || key == 'Q' || key == 'd' || key == 'D') {
+            dl_ui.open = false;
+        } else if (key == 1001 || key == 'w' || key == 'W') {
+            dl_ui.selected_preset = (dl_ui.selected_preset - 1 + n) % n;
+            need_redraw = true;
+        } else if (key == 1002 || key == 's' || key == 'S') {
+            dl_ui.selected_preset = (dl_ui.selected_preset + 1) % n;
+            need_redraw = true;
+        } else if (key == 13) {
+            g_downloads.enqueue(auth, dl_ui.target, dl_ui.selected_preset);
+            need_redraw = true;
         }
     }
+}
 
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+} // namespace
 
+int main(int argc, char* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     SetEnvironmentVariableA("PYTHONUTF8", "1");
     SetEnvironmentVariableA("PYTHONIOENCODING", "utf-8");
 
+    cleanup_old_binary();
+    init_app_paths();
+
+    CliOptions cli = parse_cli_args(argc, argv);
+    if (!cli.error.empty()) {
+        std::fprintf(stderr, "Error: %s\n", cli.error.c_str());
+        return 1;
+    }
+
+    if (!cli.output_dir.empty()) g_downloads_dir = cli.output_dir;
+    g_extra_ytdlp_args = cli.extra_ytdlp_args;
+
+    if (cli.mode == CliMode::Help) {
+        print_cli_help();
+        return 0;
+    }
+    if (cli.mode == CliMode::Version) {
+        return run_version_info();
+    }
+    if (cli.mode == CliMode::Update) {
+        return run_self_update();
+    }
+    if (cli.mode == CliMode::CheckDeps) {
+        return run_check_deps();
+    }
+
+    SetConsoleCtrlHandler(console_handler, TRUE);
+
+    // Non-TUI direct CLI modes (print/download straight to standard terminal).
+    if (cli.mode == CliMode::ListFormats || cli.mode == CliMode::DumpJson || cli.mode == CliMode::DownloadNow) {
+        TargetInfo tinfo = classify_input_target(cli.target);
+        if (!tinfo.valid) {
+            std::fprintf(stderr, "Error: Invalid URL or video ID: %s\n", cli.target.c_str());
+            return 1;
+        }
+        AuthConfig auth;
+        std::string auth_err;
+        if (!resolve_cli_auth(cli, auth, true, auth_err)) {
+            std::fprintf(stderr, "Error: %s\n", auth_err.c_str());
+            return 1;
+        }
+        if (cli.mode == CliMode::ListFormats) {
+            return run_ytdlp_passthrough(auth, tinfo.url, "-F");
+        }
+        if (cli.mode == CliMode::DumpJson) {
+            return run_ytdlp_passthrough(auth, tinfo.url, "-j");
+        }
+        return run_cli_download(auth, tinfo.url, cli.format_spec, cli.audio_only || cli.music_mode);
+    }
+
+    bool music_mode = cli.music_mode;
+
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     GetConsoleMode(hOut, &mode);
     SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    SetConsoleCtrlHandler(console_handler, TRUE);
     std::setvbuf(stdout, nullptr, _IOFBF, 256 * 1024);
 
     g_http.init();
@@ -51,11 +261,79 @@ int main(int argc, char* argv[]) {
     std::fputs("\x1b[?1049h\x1b[?25l", stdout);
     std::fflush(stdout);
 
+    auto cleanup_all = [&]() {
+        g_downloads.shutdown();
+        g_cookie_refresher.shutdown();
+        g_prefetch.shutdown();
+        g_thumbs.shutdown();
+        g_ytdlp.shutdown();
+        g_http.shutdown();
+        std::fputs("\x1b[0m\x1b[?25h\x1b[?1049l", stdout);
+        std::fflush(stdout);
+        WSACleanup();
+    };
+
+    // Direct TUI playback / download modes (-u/--url, positional URL, -d/--download).
+    if (cli.mode == CliMode::PlayUrl || cli.mode == CliMode::DownloadPanel) {
+        TargetInfo tinfo = classify_input_target(cli.target);
+        AuthConfig auth;
+        std::string auth_err;
+        if (!tinfo.valid || !resolve_cli_auth(cli, auth, true, auth_err)) {
+            cleanup_all();
+            std::fprintf(stderr, "Error: %s\n", !tinfo.valid ? ("Invalid URL or video ID: " + cli.target).c_str() : auth_err.c_str());
+            return 1;
+        }
+
+        VideoItem item;
+        std::string meta_err;
+        if (!fetch_meta_with_loader(auth, tinfo.url, music_mode, item, meta_err)) {
+            cleanup_all();
+            std::fprintf(stderr, "Error: %s\n", meta_err.empty() ? "Could not load video metadata." : meta_err.c_str());
+            return 1;
+        }
+
+        if (cli.mode == CliMode::DownloadPanel) {
+            int init_preset = find_download_preset_by_name(cli.format_spec);
+            run_standalone_download_panel(auth, item, music_mode || cli.audio_only, init_preset);
+            cleanup_all();
+            return 0;
+        }
+
+        std::vector<VideoItem> single_queue{item};
+        int q_idx = 0;
+        bool audio_only = cli.audio_only || music_mode;
+        PlaybackContext ctx{single_queue, q_idx, -1, false, 0.0, false};
+
+        while (g_running) {
+            PlayResult res = audio_only ? play_audio_cover(auth, ctx) : play_video(auth, ctx, 30);
+            if (res == PlayResult::ToggleMode) {
+                audio_only = !audio_only;
+                continue;
+            }
+            break;
+        }
+        cleanup_all();
+        return 0;
+    }
+
     AuthConfig auth;
+    std::string pre_auth_err;
+    bool has_pre_auth = resolve_cli_auth(cli, auth, (cli.mode == CliMode::Search || cli.mode == CliMode::Radio), pre_auth_err);
+    if (!pre_auth_err.empty()) {
+        cleanup_all();
+        std::fprintf(stderr, "Error: %s\n", pre_auth_err.c_str());
+        return 1;
+    }
+
     bool app_running = true;
+    bool consumed_cli_feed = false;
 
     while (g_running && app_running) {
-        if (!show_login_screen(auth, music_mode)) break;
+        if (has_pre_auth) {
+            has_pre_auth = false;
+        } else if (!show_login_screen(auth, music_mode)) {
+            break;
+        }
 
         enum class FeedKind { MusicMix, Standard, UserPlaylists };
 
@@ -106,7 +384,29 @@ int main(int argc, char* argv[]) {
             }
         };
 
-        load_default_tab();
+        if (!consumed_cli_feed && cli.mode == CliMode::Search) {
+            consumed_cli_feed = true;
+            active_tab = 5;
+            current_kind = FeedKind::Standard;
+            current_target = music_mode ? ("ytsearch25:" + cli.search_query + " audio") : ("ytsearch20:" + cli.search_query);
+            fallback_target = "ytsearch20:" + cli.search_query;
+            current_feed_name = "Search: " + cli.search_query;
+        } else if (!consumed_cli_feed && cli.mode == CliMode::Radio) {
+            consumed_cli_feed = true;
+            TargetInfo ti = classify_input_target(cli.target);
+            active_tab = 4;
+            current_kind = FeedKind::Standard;
+            if (ti.is_youtube && !ti.id.empty()) {
+                current_target = "https://music.youtube.com/watch?v=" + ti.id + "&list=RDAMVM" + ti.id;
+                fallback_target = "https://www.youtube.com/watch?v=" + ti.id + "&list=RD" + ti.id;
+            } else {
+                current_target = ti.valid ? ti.url : cli.target;
+                fallback_target.clear();
+            }
+            current_feed_name = "Radio: " + utf8_truncate(ti.id.empty() ? cli.target : ti.id, 28);
+        } else {
+            load_default_tab();
+        }
 
         std::vector<VideoItem> videos;
         std::string status_msg;
@@ -267,7 +567,7 @@ int main(int argc, char* argv[]) {
 
                 ui.append("\x1b[48;2;16;20;30m" + accent_fg + "\x1b[1m  " +
                           (music_mode ? "♫ YT-CPP // MUSIC MODE  " : "YT-CPP // VIDEO MODE  "));
-                ui.append("\x1b[0m\x1b[48;2;16;20;30m\x1b[38;2;150;165;190m  Account: " + auth.label);
+                ui.append("\x1b[0m\x1b[48;2;16;20;30m\x1b[38;2;150;165;190m  v" + kVersion + "  •  Account: " + auth.label);
                 if (show_preview) {
                     ui.append("  \x1b[38;2;95;110;135m• Cover: " + std::to_string(panel_w) + "c");
                 }
@@ -505,14 +805,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    g_downloads.shutdown();
-    g_cookie_refresher.shutdown();
-    g_prefetch.shutdown();
-    g_thumbs.shutdown();
-    g_ytdlp.shutdown();
-    g_http.shutdown();
-    std::fputs("\x1b[0m\x1b[?25h\x1b[?1049l", stdout);
-    std::fflush(stdout);
-    WSACleanup();
+    cleanup_all();
     return 0;
 }

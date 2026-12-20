@@ -1,10 +1,13 @@
 @echo off
 setlocal
-echo Building yt-cpp with g++...
+echo Building yt-cpp 0.3.0 with g++...
 g++ -std=c++17 -O2 -Wall -Wextra -Isrc ^
+    -DYT_CPP_VERSION=\"0.3.0\" -DYT_CPP_REPO=\"mrKyrik/yt-cpp\" ^
     src\app_state.cpp ^
     src\audio.cpp ^
     src\auth.cpp ^
+    src\cli.cpp ^
+    src\cli_updater.cpp ^
     src\downloader.cpp ^
     src\input_hud.cpp ^
     src\json_cookies.cpp ^
@@ -19,7 +22,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Isrc ^
     src\winhttp_wic.cpp ^
     src\ytdlp_worker.cpp ^
     -o yt-cpp.exe ^
-    -lws2_32 -lwinhttp -lwindowscodecs -lole32 -lgdi32 -lwinmm
+    -lws2_32 -lwinhttp -lwindowscodecs -lole32 -lgdi32 -lwinmm -lbcrypt
 
 if %ERRORLEVEL% neq 0 (
     echo Build failed!

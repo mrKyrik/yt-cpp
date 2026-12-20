@@ -16,24 +16,41 @@ DownloadManager g_downloads;
 
 const std::vector<DownloadPreset>& get_download_presets() {
     static const std::vector<DownloadPreset> kPresets = {
-        {"Audio • MP3 320 kbps",    "High quality music file (.mp3)",        true,
+        {"mp3-320", "Audio • MP3 320 kbps",    "High quality music file (.mp3)",        true,
          "-f \"ba/b\" -x --audio-format mp3 --audio-quality 0"},
-        {"Audio • MP3 192 kbps",    "Balanced size and quality (.mp3)",      true,
+        {"mp3-192", "Audio • MP3 192 kbps",    "Balanced size and quality (.mp3)",      true,
          "-f \"ba/b\" -x --audio-format mp3 --audio-quality 192K"},
-        {"Audio • M4A / AAC",       "Original YouTube audio stream (fast)",  true,
+        {"m4a",     "Audio • M4A / AAC",       "Original audio stream (fast)",          true,
          "-f \"ba[ext=m4a]/ba/b\" -x --audio-format m4a"},
-        {"Audio • FLAC (Lossless)", "Uncompressed audio archive (.flac)",    true,
+        {"flac",    "Audio • FLAC (Lossless)", "Uncompressed audio archive (.flac)",    true,
          "-f \"ba/b\" -x --audio-format flac"},
-        {"Video • 1080p Full HD",   "High resolution MP4 (.mp4)",            false,
+        {"1080p",   "Video • 1080p Full HD",   "High resolution MP4 (.mp4)",            false,
          "-f \"bv[height<=1080][ext=mp4]+ba[ext=m4a]/bv[height<=1080]+ba/b[height<=1080]/best\" --merge-output-format mp4"},
-        {"Video • 720p HD",         "Fast, crisp HD video (.mp4)",           false,
+        {"720p",    "Video • 720p HD",         "Fast, crisp HD video (.mp4)",           false,
          "-f \"bv[height<=720][ext=mp4]+ba[ext=m4a]/bv[height<=720]+ba/b[height<=720]/best\" --merge-output-format mp4"},
-        {"Video • 480p Lite",       "Smaller file size (.mp4)",              false,
+        {"480p",    "Video • 480p Lite",       "Smaller file size (.mp4)",              false,
          "-f \"bv[height<=480][ext=mp4]+ba[ext=m4a]/bv[height<=480]+ba/b[height<=480]/best\" --merge-output-format mp4"},
-        {"Video • Best Available",  "Highest available resolution (.mp4)",   false,
+        {"best",    "Video • Best Available",  "Highest available resolution (.mp4)",   false,
          "-f \"bv+ba/best\" --merge-output-format mp4"}
     };
     return kPresets;
+}
+
+int find_download_preset_by_name(const std::string& name) {
+    if (name.empty()) return -1;
+    std::string key = to_lower_ascii(name);
+    if (key == "mp3") key = "mp3-320";
+    if (key == "aac") key = "m4a";
+    if (key == "1080" || key == "fhd") key = "1080p";
+    if (key == "720" || key == "hd") key = "720p";
+    if (key == "480" || key == "sd") key = "480p";
+    if (key == "max") key = "best";
+
+    const auto& presets = get_download_presets();
+    for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+        if (presets[i].slug == key) return i;
+    }
+    return -1;
 }
 
 void DownloadManager::init() {
@@ -201,18 +218,23 @@ DWORD WINAPI DownloadManager::worker_proc(LPVOID param) {
         }
 
         std::error_code ec;
-        std::filesystem::create_directories("downloads", ec);
+        std::filesystem::create_directories(std::filesystem::path(utf8_to_wide(g_downloads_dir)), ec);
 
+        std::string extra = join_extra_ytdlp_args();
+        std::string out_tmpl = sanitize_arg(g_downloads_dir) + "/%(title).100B [%(id)s].%(ext)s";
         std::string base_out =
             " --no-playlist --newline --progress --no-warnings --windows-filenames --add-metadata "
-            "-o \"downloads/%(title).100B [%(id)s].%(ext)s\" \"" + sanitize_arg(job.url) + "\"";
+            "-o \"" + out_tmpl + "\" \"" + sanitize_arg(job.url) + "\"";
 
-        std::string cmd1 = "python -m yt_dlp " + job.auth.ytdlp_flag + " " + job.ytdlp_args + base_out;
+        std::string cmd1 = "python -m yt_dlp " + job.auth.ytdlp_flag +
+                           (extra.empty() ? "" : (" " + extra)) +
+                           " " + job.ytdlp_args + base_out;
         std::string last_err;
         bool ok = run_one_attempt(self, job.id, cmd1, last_err);
-        if (!ok && !self->stop && g_running) {
+        if (!ok && is_youtube_url(job.url) && !self->stop && g_running) {
             std::string cmd2 = "python -m yt_dlp --remote-components ejs:github "
                                "--extractor-args \"youtube:player_client=android_vr\" " +
+                               (extra.empty() ? "" : (extra + " ")) +
                                job.ytdlp_args + base_out;
             ok = run_one_attempt(self, job.id, cmd2, last_err);
         }
@@ -223,7 +245,7 @@ DWORD WINAPI DownloadManager::worker_proc(LPVOID param) {
                 if (j.id == job.id) {
                     j.state = ok ? State::Done : State::Failed;
                     j.percent = ok ? 100.0f : j.percent;
-                    j.status_text = ok ? "Completed (downloads\\)"
+                    j.status_text = ok ? ("Done (" + sanitize_arg(g_downloads_dir) + ")")
                                        : (last_err.empty() ? "Download failed" : utf8_truncate(last_err, 36));
                     break;
                 }
@@ -234,10 +256,90 @@ DWORD WINAPI DownloadManager::worker_proc(LPVOID param) {
     return 0;
 }
 
-void DownloadUiState::open_for(const VideoItem& item, bool default_audio) {
+int run_cli_download(const AuthConfig& auth, const std::string& url,
+                     const std::string& format_spec, bool audio_default) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(utf8_to_wide(g_downloads_dir)), ec);
+
+    std::string ytdlp_fmt_args;
+    std::string label;
+    if (!format_spec.empty()) {
+        int idx = find_download_preset_by_name(format_spec);
+        if (idx >= 0) {
+            const auto& p = get_download_presets()[idx];
+            ytdlp_fmt_args = p.ytdlp_args;
+            label = p.label;
+        } else {
+            // Treat unrecognized value as a raw yt-dlp format selector expression.
+            ytdlp_fmt_args = "-f " + quote_cmd_arg(format_spec);
+            label = "Custom format: " + format_spec;
+        }
+    } else {
+        int idx = audio_default ? 0 : 4;
+        const auto& p = get_download_presets()[idx];
+        ytdlp_fmt_args = p.ytdlp_args;
+        label = p.label;
+    }
+
+    std::string extra = join_extra_ytdlp_args();
+    std::string out_tmpl = sanitize_arg(g_downloads_dir) + "/%(title).100B [%(id)s].%(ext)s";
+    std::string cmd = "python -m yt_dlp " + auth.ytdlp_flag +
+                      (extra.empty() ? "" : (" " + extra)) +
+                      " " + ytdlp_fmt_args +
+                      " --no-playlist --newline --progress --windows-filenames --add-metadata"
+                      " -o \"" + out_tmpl + "\" \"" + sanitize_arg(url) + "\"";
+
+    std::printf("Downloading (%s) -> %s\n", label.c_str(), g_downloads_dir.c_str());
+    std::fflush(stdout);
+
+    PipeProcess pp = start_pipe_process(cmd, true, false, 65536);
+    if (!pp.ok) {
+        std::puts("Error: Could not launch python -m yt_dlp.");
+        return 1;
+    }
+
+    std::string acc;
+    char buf[2048];
+    DWORD r = 0;
+    while (g_running && ReadFile(pp.hRead, buf, sizeof(buf), &r, nullptr) && r > 0) {
+        acc.append(buf, r);
+        size_t pos = 0;
+        while (true) {
+            size_t nl = acc.find_first_of("\r\n", pos);
+            if (nl == std::string::npos) break;
+            std::string line = acc.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (line.empty()) continue;
+            if (line.find("[download]") != std::string::npos && line.find('%') != std::string::npos) {
+                std::printf("\r  %s\x1b[K", line.c_str());
+                std::fflush(stdout);
+            } else {
+                std::printf("\n%s", line.c_str());
+                std::fflush(stdout);
+            }
+        }
+        if (pos > 0) acc.erase(0, pos);
+    }
+    std::puts("");
+
+    DWORD code = 1;
+    if (g_running) {
+        WaitForSingleObject(pp.pi.hProcess, 10000);
+        GetExitCodeProcess(pp.pi.hProcess, &code);
+    }
+    kill_pipe_process(pp);
+    return (code == 0) ? 0 : 1;
+}
+
+void DownloadUiState::open_for(const VideoItem& item, bool default_audio, int initial_preset) {
     if (item.is_playlist || item.id.empty()) return;
     target = item;
-    selected_preset = default_audio ? 0 : 4; // Audio: MP3 320, Video: 1080p MP4.
+    const int n = static_cast<int>(get_download_presets().size());
+    if (initial_preset >= 0 && initial_preset < n) {
+        selected_preset = initial_preset;
+    } else {
+        selected_preset = default_audio ? 0 : 4; // Audio: MP3 320, Video: 1080p MP4.
+    }
     open = true;
 }
 
@@ -261,7 +363,7 @@ void draw_download_panel(std::string& ui, int cols, int rows, const DownloadUiSt
         ui.append("\x1b[" + std::to_string(r) + ";" + std::to_string(c) + "H");
     };
 
-    std::string tag = " ⬇ DOWNLOADS (downloads\\) ";
+    std::string tag = " ⬇ DOWNLOADS (" + g_downloads_dir + ") ";
     int tag_vis = static_cast<int>(utf8_char_count(tag));
 
     goto_xy(y, x);

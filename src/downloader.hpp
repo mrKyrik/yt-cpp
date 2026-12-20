@@ -8,6 +8,7 @@
 #include <vector>
 
 struct DownloadPreset {
+    std::string slug;       // Short CLI identifier for -f/--format (e.g. "mp3-320", "1080p").
     std::string label;
     std::string desc;
     bool audio_only;
@@ -15,6 +16,7 @@ struct DownloadPreset {
 };
 
 const std::vector<DownloadPreset>& get_download_presets();
+int find_download_preset_by_name(const std::string& name);
 
 struct DownloadManager {
     enum class State { Queued, Running, Done, Failed };
@@ -50,12 +52,16 @@ struct DownloadManager {
 
 extern DownloadManager g_downloads;
 
+// Headless terminal download for CLI --now mode (no alternate-screen TUI).
+int run_cli_download(const AuthConfig& auth, const std::string& url,
+                     const std::string& format_spec, bool audio_default);
+
 struct DownloadUiState {
     bool open = false;
     int selected_preset = 0;
     VideoItem target;
 
-    void open_for(const VideoItem& item, bool default_audio);
+    void open_for(const VideoItem& item, bool default_audio, int initial_preset = -1);
 };
 
 void draw_download_panel(std::string& ui, int cols, int rows, const DownloadUiState& dl);
