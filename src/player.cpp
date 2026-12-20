@@ -1,8 +1,11 @@
 #include "player.hpp"
 #include "audio.hpp"
 #include "downloader.hpp"
+#include "lyrics_info.hpp"
+#include "overlays.hpp"
 #include "prefetch.hpp"
 #include "process.hpp"
+#include "tui.hpp"
 #include "utils.hpp"
 #include "winhttp_wic.hpp"
 #include "ytdlp_worker.hpp"
@@ -16,6 +19,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -39,6 +44,89 @@ DWORD WINAPI async_resolve_proc(LPVOID param) {
     st->ok = res;
     st->done = true;
     return 0;
+}
+
+DWORD WINAPI live_radio_proc(LPVOID param) {
+    auto* sp = static_cast<std::shared_ptr<LiveRadioJob>*>(param);
+    auto job = *sp;
+    delete sp;
+
+    auto tracks = fetch_videos_single(job->auth, job->seed.radio_url(), 30, job->err);
+    if (tracks.empty() && !job->seed.is_external && !job->seed.id.empty()) {
+        std::string rd_url = "https://www.youtube.com/watch?v=" + job->seed.id + "&list=RD" + job->seed.id;
+        tracks = fetch_videos_single(job->auth, rd_url, 30, job->err);
+    }
+    for (auto& t : tracks) {
+        if (!t.is_playlist && !t.id.empty() && t.id != job->seed.id) {
+            job->tracks.push_back(std::move(t));
+        }
+    }
+    job->done = true;
+    return 0;
+}
+
+std::shared_ptr<LiveRadioJob> launch_live_radio(const AuthConfig& auth, const VideoItem& seed) {
+    auto job = std::make_shared<LiveRadioJob>();
+    job->auth = auth;
+    job->seed = seed;
+    auto* heap_ptr = new std::shared_ptr<LiveRadioJob>(job);
+    HANDLE th = CreateThread(nullptr, 0, live_radio_proc, heap_ptr, 0, nullptr);
+    if (!th) {
+        delete heap_ptr;
+        return nullptr;
+    }
+    CloseHandle(th);
+    return job;
+}
+
+// Replaces upcoming tracks (playing_idx + 1 .. end) seamlessly without stopping playback.
+bool poll_live_radio(std::shared_ptr<LiveRadioJob>& radio_job, PlaybackContext& ctx,
+                     const AuthConfig& auth, bool audio_only, double cur_sec, double total_sec,
+                     ToastBanner& toast) {
+    if (!radio_job || !radio_job->done.load()) return false;
+    auto tracks = std::move(radio_job->tracks);
+    std::string err = radio_job->err;
+    radio_job.reset();
+
+    if (tracks.empty()) {
+        toast.show(err.empty() ? "No radio tracks found." : ("Radio error: " + utf8_truncate(err, 32)));
+        return true;
+    }
+
+    std::unordered_set<std::string> seen;
+    if (ctx.playing_idx >= 0 && ctx.playing_idx < static_cast<int>(ctx.queue.size())) {
+        seen.insert(ctx.queue[ctx.playing_idx].id);
+        ctx.queue.resize(static_cast<size_t>(ctx.playing_idx + 1));
+    } else {
+        ctx.queue.clear();
+    }
+
+    int added = 0;
+    for (auto& t : tracks) {
+        if (seen.insert(t.id).second) {
+            ctx.queue.push_back(std::move(t));
+            added++;
+        }
+    }
+    g_prefetch.clear_pending();
+    trigger_upcoming_prefetches(auth, ctx, audio_only, cur_sec, total_sec);
+    toast.show("♫ Radio loaded (+" + std::to_string(added) + " tracks queued)");
+    return true;
+}
+
+// mode: 1 = Play Next (right after playing_idx), 2 = Append to end.
+void insert_into_queue(PlaybackContext& ctx, const VideoItem& item, int mode,
+                       const AuthConfig& auth, bool audio_only, double cur_sec, double total_sec,
+                       ToastBanner& toast) {
+    if (mode == 1) {
+        int pos = std::min(static_cast<int>(ctx.queue.size()), ctx.playing_idx + 1);
+        ctx.queue.insert(ctx.queue.begin() + pos, item);
+        toast.show("+ Next: " + utf8_truncate(item.title, 34));
+    } else {
+        ctx.queue.push_back(item);
+        toast.show("+ Added to queue: " + utf8_truncate(item.title, 28));
+    }
+    trigger_upcoming_prefetches(auth, ctx, audio_only, cur_sec, total_sec);
 }
 
 // Fetches stream URLs (plus optional 5s PCM & first-frame RAM buffers) from cache or resolves asynchronously.
@@ -132,10 +220,9 @@ bool read_exact_interruptible(PipeProcess& pp, uint8_t* dst, size_t n,
         }
 
         PlaybackAction act = poll_playback_action(queue_open, dl_open);
-        if (act == PlaybackAction::Stopped)         { out_res = PlayResult::Stopped;    interrupted = true; return false; }
-        else if (act == PlaybackAction::Next)       { out_res = PlayResult::Next;       interrupted = true; return false; }
-        else if (act == PlaybackAction::Prev)       { out_res = PlayResult::Prev;       interrupted = true; return false; }
-        else if (act == PlaybackAction::StartRadio) { out_res = PlayResult::StartRadio; interrupted = true; return false; }
+        if (act == PlaybackAction::Stopped)   { out_res = PlayResult::Stopped; interrupted = true; return false; }
+        else if (act == PlaybackAction::Next) { out_res = PlayResult::Next;    interrupted = true; return false; }
+        else if (act == PlaybackAction::Prev) { out_res = PlayResult::Prev;    interrupted = true; return false; }
         else if (act != PlaybackAction::None) {
             if (on_live_action(act)) return false;
         }
@@ -245,7 +332,7 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
         std::string icon = is_paused
                                ? "\x1b[38;2;255;200;75m ⏸ [PAUSED] "
                                : "\x1b[38;2;0;229;255m ▶ ";
-        std::string hints = "  |  [Space] Pause [V] Audio [D] Download [L] Queue [←/→] ±5s [Q] Quit";
+        std::string hints = "  |  [Space] Pause [V] Audio [I] Info [O] +Queue [G] Radio [D] DL [L] Queue [Q] Quit";
         int reserve_w = (is_paused ? 16 : 6) + static_cast<int>(utf8_char_count(hints)) +
                         static_cast<int>(utf8_char_count(dl_badge));
         return "\x1b[" + std::to_string(rows + 1) + ";1H"
@@ -266,6 +353,10 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
     QueueUiState qstate;
     qstate.sync_on_open(ctx);
     DownloadUiState dl_ui;
+    InfoOverlayState info_ui;
+    AddToQueueUiState addq_ui;
+    std::shared_ptr<LiveRadioJob> radio_job;
+    ToastBanner toast;
     bool was_overlay_active = false;
     bool prefetch2_checked = false;
 
@@ -275,6 +366,14 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
     auto current_playback_sec = [&](std::chrono::steady_clock::time_point now) {
         if (!audio_started || is_paused) return base_sec;
         return base_sec + std::chrono::duration<double>(now - start_time).count();
+    };
+
+    auto focused_item = [&]() -> const VideoItem& {
+        if (ctx.queue_open && qstate.cursor_idx >= 0 &&
+            qstate.cursor_idx < static_cast<int>(ctx.queue.size())) {
+            return ctx.queue[qstate.cursor_idx];
+        }
+        return item;
     };
 
     auto rebuild_base_frame = [&]() {
@@ -345,7 +444,9 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
 
     auto flush_screen_with_hud = [&](std::chrono::steady_clock::time_point now) {
         if (base_frame_out.empty()) return;
-        if (!ctx.queue_open && !dl_ui.open && !hud.any_active(now)) {
+        bool has_any = ctx.queue_open || dl_ui.open || info_ui.open || addq_ui.open ||
+                       hud.any_active(now) || toast.active(now);
+        if (!has_any) {
             std::fwrite(base_frame_out.data(), 1, base_frame_out.size(), stdout);
             std::fwrite(status_bar.data(), 1, status_bar.size(), stdout);
             std::fwrite("\x1b[?2026l", 1, 8, stdout);
@@ -361,6 +462,16 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
             if (dl_ui.open) {
                 draw_download_panel(overlay_out, cols, rows, dl_ui);
             }
+            if (info_ui.open) {
+                TrackInfoSnapshot snap = g_track_info.get_snapshot(info_ui.target.url());
+                draw_info_overlay(overlay_out, cols, rows, info_ui, snap.metrics, snap.meta_loading);
+            }
+            if (addq_ui.open) {
+                draw_add_to_queue_overlay(overlay_out, cols, rows, addq_ui);
+            }
+            if (toast.active(now)) {
+                draw_toast(overlay_out, cols, toast, now);
+            }
             std::fwrite(base_frame_out.data(), 1, base_frame_out.size(), stdout);
             std::fwrite(overlay_out.data(), 1, overlay_out.size(), stdout);
             std::fwrite(status_bar.data(), 1, status_bar.size(), stdout);
@@ -369,7 +480,7 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
         std::fflush(stdout);
     };
 
-    // 0 ms instant start: render the prebuffered first frame and kick off the 5s RAM audio immediately.
+    // 0 ms instant start.
     if (init_sec < 0.25 && prebuf_first_frame && prebuf_first_frame->size() == frame_bytes) {
         rgb = *prebuf_first_frame;
         prev_rgb = rgb;
@@ -390,29 +501,81 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
         return PlayResult::Stopped;
     }
 
+    auto trigger_radio_seamless = [&]() {
+        VideoItem seed = focused_item();
+        radio_job = launch_live_radio(auth, seed);
+        toast.show("♫ Loading radio from: " + utf8_truncate(seed.title, 26));
+    };
+
+    auto handle_modal_overlays = [&]() -> bool {
+        while (g_running && !interrupted && (info_ui.open || addq_ui.open)) {
+            auto now = std::chrono::steady_clock::now();
+            bool redraw = g_track_info.dirty.exchange(false) || g_downloads.dirty.exchange(false);
+            if (addq_ui.poll_job()) redraw = true;
+            if (poll_live_radio(radio_job, ctx, auth, false, current_playback_sec(now), total_sec, toast)) {
+                redraw = true;
+            }
+            if (redraw) flush_screen_with_hud(now);
+
+            int key = read_key_timeout(45);
+            if (key == -1) continue;
+            if (info_ui.open) {
+                TrackInfoSnapshot snap = g_track_info.get_snapshot(info_ui.target.url());
+                std::string nav_t, nav_l;
+                InfoOverlayCmd cmd = info_ui.handle_key(key, snap.metrics, nav_t, nav_l);
+                if (cmd == InfoOverlayCmd::OpenChannel) {
+                    ctx.nav_target = nav_t; ctx.nav_label = nav_l;
+                    result = PlayResult::OpenChannel; interrupted = true; return true;
+                } else if (cmd == InfoOverlayCmd::OpenAlbum) {
+                    ctx.nav_target = nav_t; ctx.nav_label = nav_l;
+                    result = PlayResult::OpenAlbum; interrupted = true; return true;
+                } else if (cmd == InfoOverlayCmd::StartRadio) {
+                    trigger_radio_seamless();
+                } else if (cmd == InfoOverlayCmd::Download) {
+                    dl_ui.open_for(info_ui.target, false);
+                } else if (cmd == InfoOverlayCmd::OpenInBrowser) {
+                    toast.show("Opened in browser.");
+                }
+                flush_screen_with_hud(std::chrono::steady_clock::now());
+            } else if (addq_ui.open) {
+                VideoItem picked;
+                bool rdr = false;
+                int add_mode = addq_ui.handle_key(key, auth, false, picked, rdr);
+                if (add_mode > 0) {
+                    insert_into_queue(ctx, picked, add_mode, auth, false, current_playback_sec(now), total_sec, toast);
+                }
+                if (rdr) flush_screen_with_hud(std::chrono::steady_clock::now());
+            }
+        }
+        return false;
+    };
+
     auto handle_live_action = [&](PlaybackAction act) -> bool {
         auto now = std::chrono::steady_clock::now();
+        if (act == PlaybackAction::StartRadio) {
+            trigger_radio_seamless();
+            return false;
+        }
+        if (act == PlaybackAction::ToggleInfo) {
+            info_ui.open_for(focused_item(), auth);
+            flush_screen_with_hud(now);
+            return handle_modal_overlays();
+        }
+        if (act == PlaybackAction::ToggleAddQueue) {
+            addq_ui.open_popup();
+            flush_screen_with_hud(now);
+            return handle_modal_overlays();
+        }
         if (act == PlaybackAction::ToggleDownload) {
-            if (dl_ui.open) {
-                dl_ui.open = false;
-            } else {
-                const VideoItem& target = (ctx.queue_open && qstate.cursor_idx >= 0 &&
-                                           qstate.cursor_idx < static_cast<int>(ctx.queue.size()))
-                                              ? ctx.queue[qstate.cursor_idx]
-                                              : item;
-                dl_ui.open_for(target, false);
-            }
+            if (dl_ui.open) dl_ui.open = false;
+            else dl_ui.open_for(focused_item(), false);
             return false;
         }
         if (dl_ui.open) {
             const int n = static_cast<int>(get_download_presets().size());
-            if (act == PlaybackAction::DlUp) {
-                dl_ui.selected_preset = (dl_ui.selected_preset - 1 + n) % n;
-                return false;
-            } else if (act == PlaybackAction::DlDown) {
-                dl_ui.selected_preset = (dl_ui.selected_preset + 1) % n;
-                return false;
-            } else if (act == PlaybackAction::DlConfirm) {
+            if (act == PlaybackAction::DlUp) { dl_ui.selected_preset = (dl_ui.selected_preset - 1 + n) % n; return false; }
+            if (act == PlaybackAction::DlDown) { dl_ui.selected_preset = (dl_ui.selected_preset + 1) % n; return false; }
+            if (act == PlaybackAction::DlConfirm) {
                 g_downloads.enqueue(auth, dl_ui.target, dl_ui.selected_preset);
                 status_bar = build_status_bar();
                 return false;
@@ -543,19 +706,21 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
             status_bar = build_status_bar();
             if (dl_ui.open) flush_screen_with_hud(std::chrono::steady_clock::now());
         }
+        if (poll_live_radio(radio_job, ctx, auth, false, current_playback_sec(std::chrono::steady_clock::now()), total_sec, toast)) {
+            flush_screen_with_hud(std::chrono::steady_clock::now());
+        }
 
         if (is_paused) {
             auto now = std::chrono::steady_clock::now();
             PlaybackAction act = poll_playback_action(ctx.queue_open, dl_ui.open);
-            if (act == PlaybackAction::Stopped)         { result = PlayResult::Stopped;    interrupted = true; break; }
-            else if (act == PlaybackAction::Next)       { result = PlayResult::Next;       interrupted = true; break; }
-            else if (act == PlaybackAction::Prev)       { result = PlayResult::Prev;       interrupted = true; break; }
-            else if (act == PlaybackAction::StartRadio) { result = PlayResult::StartRadio; interrupted = true; break; }
+            if (act == PlaybackAction::Stopped)   { result = PlayResult::Stopped; interrupted = true; break; }
+            else if (act == PlaybackAction::Next) { result = PlayResult::Next;    interrupted = true; break; }
+            else if (act == PlaybackAction::Prev) { result = PlayResult::Prev;    interrupted = true; break; }
             else if (act != PlaybackAction::None) {
                 if (handle_live_action(act)) break;
                 auto tnow = std::chrono::steady_clock::now();
                 flush_screen_with_hud(tnow);
-                was_overlay_active = hud.any_active(tnow) || ctx.queue_open || dl_ui.open;
+                was_overlay_active = hud.any_active(tnow) || ctx.queue_open || dl_ui.open || toast.active(tnow);
                 if (!is_paused) continue;
             }
 
@@ -572,8 +737,8 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
             }
 
             bool thumb_ready = ctx.queue_open && g_thumbs.dirty.exchange(false);
-            bool hud_now = hud.any_active(now);
-            bool osd_tick = hud_now &&
+            bool hud_now = hud.any_active(now) || toast.active(now);
+            bool osd_tick = hud.any_active(now) &&
                             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_osd_draw_tp).count() >= 55;
             if (thumb_ready || osd_tick || (was_overlay_active && !(hud_now || ctx.queue_open || dl_ui.open))) {
                 last_osd_draw_tp = now;
@@ -594,7 +759,7 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
                 if (!abort_now) {
                     auto now = std::chrono::steady_clock::now();
                     flush_screen_with_hud(now);
-                    was_overlay_active = hud.any_active(now) || ctx.queue_open || dl_ui.open;
+                    was_overlay_active = hud.any_active(now) || ctx.queue_open || dl_ui.open || toast.active(now);
                 }
                 return abort_now;
             },
@@ -687,7 +852,7 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
         }
 
         bool thumb_ready = ctx.queue_open && g_thumbs.dirty.exchange(false);
-        bool overlay_now = hud.any_active(now) || ctx.queue_open || dl_ui.open;
+        bool overlay_now = hud.any_active(now) || ctx.queue_open || dl_ui.open || toast.active(now);
         if (frame_changed || hud.any_active(now) || thumb_ready || (was_overlay_active && !overlay_now)) {
             flush_screen_with_hud(now);
             was_overlay_active = overlay_now;
@@ -702,15 +867,14 @@ PlayResult play_video(const AuthConfig& auth, PlaybackContext& ctx, int target_f
             std::chrono::microseconds(static_cast<int64_t>(frame_idx * 1'000'000.0 / target_fps));
         while (g_running && !interrupted && !is_paused && std::chrono::steady_clock::now() < next_time) {
             PlaybackAction act = poll_playback_action(ctx.queue_open, dl_ui.open);
-            if (act == PlaybackAction::Stopped)         { result = PlayResult::Stopped;    interrupted = true; break; }
-            else if (act == PlaybackAction::Next)       { result = PlayResult::Next;       interrupted = true; break; }
-            else if (act == PlaybackAction::Prev)       { result = PlayResult::Prev;       interrupted = true; break; }
-            else if (act == PlaybackAction::StartRadio) { result = PlayResult::StartRadio; interrupted = true; break; }
+            if (act == PlaybackAction::Stopped)   { result = PlayResult::Stopped; interrupted = true; break; }
+            else if (act == PlaybackAction::Next) { result = PlayResult::Next;    interrupted = true; break; }
+            else if (act == PlaybackAction::Prev) { result = PlayResult::Prev;    interrupted = true; break; }
             else if (act != PlaybackAction::None) {
                 if (handle_live_action(act)) break;
                 auto tnow = std::chrono::steady_clock::now();
                 flush_screen_with_hud(tnow);
-                was_overlay_active = hud.any_active(tnow) || ctx.queue_open || dl_ui.open;
+                was_overlay_active = hud.any_active(tnow) || ctx.queue_open || dl_ui.open || toast.active(tnow);
                 if (is_paused) break;
             } else if (ctx.queue_open && g_thumbs.dirty.exchange(false)) {
                 flush_screen_with_hud(std::chrono::steady_clock::now());
@@ -768,7 +932,6 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
     bool audio_started = false;
     bool need_seek_on_resume = false;
 
-    // 0 ms instant audio: fade in directly from the 5s RAM prebuffer.
     if (!is_paused) {
         if (!audio.start(audio_src, base_sec, prebuf_pcm, prebuf_complete, true)) {
             return PlayResult::Stopped;
@@ -779,11 +942,14 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
     }
 
     trigger_upcoming_prefetches(auth, ctx, true, base_sec, total_sec);
+    g_track_info.request(auth, item);
 
     auto start_tp = std::chrono::steady_clock::now();
     PlayResult result = PlayResult::Finished;
 
     int last_sec = -1;
+    int last_lyric_idx = -2;
+    double lyrics_offset_sec = 0.0;
     TermSize rendered_ts{0, 0};
     int art_w = 0;
     std::vector<std::string> art;
@@ -793,7 +959,12 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
     QueueUiState qstate;
     qstate.sync_on_open(ctx);
     DownloadUiState dl_ui;
+    InfoOverlayState info_ui;
+    AddToQueueUiState addq_ui;
+    std::shared_ptr<LiveRadioJob> radio_job;
+    ToastBanner toast;
     bool was_hud_active = false;
+    bool was_toast_active = false;
     bool prefetch2_checked = false;
     int pending_seek_delta = 0;
     auto last_seek_key_tp = start_tp;
@@ -803,6 +974,14 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
     auto current_playback_sec = [&](std::chrono::steady_clock::time_point now) {
         if (is_paused || !audio_started) return base_sec;
         return base_sec + std::chrono::duration<double>(now - start_tp).count();
+    };
+
+    auto focused_item = [&]() -> const VideoItem& {
+        if (ctx.queue_open && qstate.cursor_idx >= 0 &&
+            qstate.cursor_idx < static_cast<int>(ctx.queue.size())) {
+            return ctx.queue[qstate.cursor_idx];
+        }
+        return item;
     };
 
     while (g_running) {
@@ -816,103 +995,158 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
             trigger_upcoming_prefetches(auth, ctx, true, cur_sec, total_sec);
         }
 
-        PlaybackAction act = poll_playback_action(ctx.queue_open, dl_ui.open);
-        if (act == PlaybackAction::Stopped)         { result = PlayResult::Stopped;    break; }
-        else if (act == PlaybackAction::Next)       { result = PlayResult::Next;       break; }
-        else if (act == PlaybackAction::Prev)       { result = PlayResult::Prev;       break; }
-        else if (act == PlaybackAction::StartRadio) { result = PlayResult::StartRadio; break; }
-        else if (act == PlaybackAction::ToggleDownload) {
-            if (dl_ui.open) {
-                dl_ui.open = false;
-            } else {
-                const VideoItem& target = (ctx.queue_open && qstate.cursor_idx >= 0 &&
-                                           qstate.cursor_idx < static_cast<int>(ctx.queue.size()))
-                                              ? ctx.queue[qstate.cursor_idx]
-                                              : item;
-                dl_ui.open_for(target, true);
-            }
+        if (poll_live_radio(radio_job, ctx, auth, true, cur_sec, total_sec, toast)) {
             force_redraw = true;
-        } else if (dl_ui.open && (act == PlaybackAction::DlUp || act == PlaybackAction::DlDown ||
-                                  act == PlaybackAction::DlConfirm)) {
-            const int n = static_cast<int>(get_download_presets().size());
-            if (act == PlaybackAction::DlUp) dl_ui.selected_preset = (dl_ui.selected_preset - 1 + n) % n;
-            else if (act == PlaybackAction::DlDown) dl_ui.selected_preset = (dl_ui.selected_preset + 1) % n;
-            else if (act == PlaybackAction::DlConfirm) g_downloads.enqueue(auth, dl_ui.target, dl_ui.selected_preset);
+        }
+        if (addq_ui.poll_job()) {
             force_redraw = true;
-        } else if (act == PlaybackAction::ToggleMode) {
-            ctx.resume_sec = cur_sec;
-            ctx.start_paused = is_paused;
-            result = PlayResult::ToggleMode;
-            break;
-        } else if (act == PlaybackAction::TogglePause) {
-            if (!is_paused) {
-                base_sec = cur_sec;
-                is_paused = true;
-                if (audio_started) audio.set_paused(true);
-            } else {
-                is_paused = false;
-                if (!audio_started) {
-                    if (!audio.start(audio_src, base_sec, base_sec < 0.25 ? prebuf_pcm : nullptr,
-                                     prebuf_complete, true)) {
-                        result = PlayResult::Stopped;
-                        break;
+        }
+
+        if (info_ui.open || addq_ui.open) {
+            int key = read_key_timeout(0);
+            if (key != -1 && key != 0) {
+                if (info_ui.open) {
+                    TrackInfoSnapshot snap = g_track_info.get_snapshot(info_ui.target.url());
+                    std::string nav_t, nav_l;
+                    InfoOverlayCmd cmd = info_ui.handle_key(key, snap.metrics, nav_t, nav_l);
+                    if (cmd == InfoOverlayCmd::OpenChannel) {
+                        ctx.nav_target = nav_t; ctx.nav_label = nav_l;
+                        result = PlayResult::OpenChannel; break;
+                    } else if (cmd == InfoOverlayCmd::OpenAlbum) {
+                        ctx.nav_target = nav_t; ctx.nav_label = nav_l;
+                        result = PlayResult::OpenAlbum; break;
+                    } else if (cmd == InfoOverlayCmd::StartRadio) {
+                        VideoItem seed = info_ui.target;
+                        radio_job = launch_live_radio(auth, seed);
+                        toast.show("♫ Loading radio from: " + utf8_truncate(seed.title, 26));
+                    } else if (cmd == InfoOverlayCmd::Download) {
+                        dl_ui.open_for(info_ui.target, true);
+                    } else if (cmd == InfoOverlayCmd::OpenInBrowser) {
+                        toast.show("Opened in browser.");
                     }
-                    audio_started = true;
-                    need_seek_on_resume = false;
-                } else if (need_seek_on_resume) {
-                    need_seek_on_resume = false;
-                    if (audio.using_mpv()) {
-                        audio.seek_fast(base_sec);
-                        audio.set_paused(false);
-                    } else {
-                        audio.start(audio_src, base_sec, nullptr, false, false);
+                    force_redraw = true;
+                } else if (addq_ui.open) {
+                    VideoItem picked;
+                    bool rdr = false;
+                    int add_mode = addq_ui.handle_key(key, auth, true, picked, rdr);
+                    if (add_mode > 0) {
+                        insert_into_queue(ctx, picked, add_mode, auth, true, cur_sec, total_sec, toast);
                     }
-                } else {
-                    audio.set_paused(false);
+                    if (rdr) force_redraw = true;
                 }
-                start_tp = now;
             }
-            hud.trigger_timeline(now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::ToggleQueue) {
-            ctx.queue_open = !ctx.queue_open;
-            if (ctx.queue_open) qstate.sync_on_open(ctx);
-            force_redraw = true;
-        } else if (ctx.queue_open && (act == PlaybackAction::QueueUp || act == PlaybackAction::QueueDown ||
-                                      act == PlaybackAction::QueueMoveUp || act == PlaybackAction::QueueMoveDown ||
-                                      act == PlaybackAction::QueueMoveToggle || act == PlaybackAction::QueueRemove ||
-                                      act == PlaybackAction::QueueJump)) {
-            bool mutated = false;
-            if (qstate.handle_action(act, ctx, result, mutated)) break;
-            if (mutated) trigger_upcoming_prefetches(auth, ctx, true, cur_sec, total_sec);
-            force_redraw = true;
-        } else if (act == PlaybackAction::VolUp) {
-            g_muted = false;
-            g_volume = std::min(100, g_volume.load() + 5);
-            hud.trigger_volume(now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::VolDown) {
-            g_muted = false;
-            g_volume = std::max(0, g_volume.load() - 5);
-            hud.trigger_volume(now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::Mute) {
-            g_muted = !g_muted.load();
-            hud.trigger_volume(now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::SeekBack) {
-            pending_seek_delta -= 5;
-            last_seek_key_tp = now;
-            hud.trigger_seek(-5, now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::SeekFwd) {
-            pending_seek_delta += 5;
-            last_seek_key_tp = now;
-            hud.trigger_seek(+5, now);
-            force_redraw = true;
-        } else if (act == PlaybackAction::ShowHud) {
-            hud.trigger_timeline(now);
-            force_redraw = true;
+        } else {
+            PlaybackAction act = poll_playback_action(ctx.queue_open, dl_ui.open);
+            if (act == PlaybackAction::Stopped)   { result = PlayResult::Stopped; break; }
+            else if (act == PlaybackAction::Next) { result = PlayResult::Next;    break; }
+            else if (act == PlaybackAction::Prev) { result = PlayResult::Prev;    break; }
+            else if (act == PlaybackAction::StartRadio) {
+                VideoItem seed = focused_item();
+                radio_job = launch_live_radio(auth, seed);
+                toast.show("♫ Loading radio from: " + utf8_truncate(seed.title, 26));
+                force_redraw = true;
+            } else if (act == PlaybackAction::ToggleInfo) {
+                info_ui.open_for(focused_item(), auth);
+                force_redraw = true;
+            } else if (act == PlaybackAction::ToggleAddQueue) {
+                addq_ui.open_popup();
+                force_redraw = true;
+            } else if (act == PlaybackAction::LyricsSyncBack) {
+                lyrics_offset_sec -= 0.5;
+                char tb[48]; std::snprintf(tb, sizeof(tb), "Lyrics sync: %+.1fs", lyrics_offset_sec);
+                toast.show(tb, 1600);
+                force_redraw = true;
+            } else if (act == PlaybackAction::LyricsSyncFwd) {
+                lyrics_offset_sec += 0.5;
+                char tb[48]; std::snprintf(tb, sizeof(tb), "Lyrics sync: %+.1fs", lyrics_offset_sec);
+                toast.show(tb, 1600);
+                force_redraw = true;
+            } else if (act == PlaybackAction::ToggleDownload) {
+                if (dl_ui.open) dl_ui.open = false;
+                else dl_ui.open_for(focused_item(), true);
+                force_redraw = true;
+            } else if (dl_ui.open && (act == PlaybackAction::DlUp || act == PlaybackAction::DlDown ||
+                                      act == PlaybackAction::DlConfirm)) {
+                const int n = static_cast<int>(get_download_presets().size());
+                if (act == PlaybackAction::DlUp) dl_ui.selected_preset = (dl_ui.selected_preset - 1 + n) % n;
+                else if (act == PlaybackAction::DlDown) dl_ui.selected_preset = (dl_ui.selected_preset + 1) % n;
+                else if (act == PlaybackAction::DlConfirm) g_downloads.enqueue(auth, dl_ui.target, dl_ui.selected_preset);
+                force_redraw = true;
+            } else if (act == PlaybackAction::ToggleMode) {
+                ctx.resume_sec = cur_sec;
+                ctx.start_paused = is_paused;
+                result = PlayResult::ToggleMode;
+                break;
+            } else if (act == PlaybackAction::TogglePause) {
+                if (!is_paused) {
+                    base_sec = cur_sec;
+                    is_paused = true;
+                    if (audio_started) audio.set_paused(true);
+                } else {
+                    is_paused = false;
+                    if (!audio_started) {
+                        if (!audio.start(audio_src, base_sec, base_sec < 0.25 ? prebuf_pcm : nullptr,
+                                         prebuf_complete, true)) {
+                            result = PlayResult::Stopped;
+                            break;
+                        }
+                        audio_started = true;
+                        need_seek_on_resume = false;
+                    } else if (need_seek_on_resume) {
+                        need_seek_on_resume = false;
+                        if (audio.using_mpv()) {
+                            audio.seek_fast(base_sec);
+                            audio.set_paused(false);
+                        } else {
+                            audio.start(audio_src, base_sec, nullptr, false, false);
+                        }
+                    } else {
+                        audio.set_paused(false);
+                    }
+                    start_tp = now;
+                }
+                hud.trigger_timeline(now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::ToggleQueue) {
+                ctx.queue_open = !ctx.queue_open;
+                if (ctx.queue_open) qstate.sync_on_open(ctx);
+                force_redraw = true;
+            } else if (ctx.queue_open && (act == PlaybackAction::QueueUp || act == PlaybackAction::QueueDown ||
+                                          act == PlaybackAction::QueueMoveUp || act == PlaybackAction::QueueMoveDown ||
+                                          act == PlaybackAction::QueueMoveToggle || act == PlaybackAction::QueueRemove ||
+                                          act == PlaybackAction::QueueJump)) {
+                bool mutated = false;
+                if (qstate.handle_action(act, ctx, result, mutated)) break;
+                if (mutated) trigger_upcoming_prefetches(auth, ctx, true, cur_sec, total_sec);
+                force_redraw = true;
+            } else if (act == PlaybackAction::VolUp) {
+                g_muted = false;
+                g_volume = std::min(100, g_volume.load() + 5);
+                hud.trigger_volume(now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::VolDown) {
+                g_muted = false;
+                g_volume = std::max(0, g_volume.load() - 5);
+                hud.trigger_volume(now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::Mute) {
+                g_muted = !g_muted.load();
+                hud.trigger_volume(now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::SeekBack) {
+                pending_seek_delta -= 5;
+                last_seek_key_tp = now;
+                hud.trigger_seek(-5, now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::SeekFwd) {
+                pending_seek_delta += 5;
+                last_seek_key_tp = now;
+                hud.trigger_seek(+5, now);
+                force_redraw = true;
+            } else if (act == PlaybackAction::ShowHud) {
+                hud.trigger_timeline(now);
+                force_redraw = true;
+            }
         }
 
         if (pending_seek_delta != 0) {
@@ -944,14 +1178,19 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
         TermSize cur_ts = get_term_size();
         bool size_changed = (cur_ts.cols != rendered_ts.cols || cur_ts.rows != rendered_ts.rows);
         int sec = static_cast<int>(cur_sec);
+        bool split_dashboard = (cur_ts.cols >= 84 && cur_ts.rows >= 26);
+        int dash_h = split_dashboard ? std::clamp((cur_ts.rows * 34) / 100, 10, 16) : 0;
 
         if (size_changed) {
             rendered_ts = cur_ts;
             art.clear();
             if (cur_ts.cols >= 52 && cur_ts.rows >= 18 && !item.preview_image_url().empty()) {
                 double ratio = item.is_square_cover() ? 1.0 : (16.0 / 9.0);
-                int max_w = std::min(cur_ts.cols - 10, 110);
-                int max_h = std::max(6, cur_ts.rows - 11);
+                // Reserve space for top bar (2), cover, clean title/artist/visualizer (5), and lower dashboard.
+                int max_w = std::min(cur_ts.cols - 10, split_dashboard ? 92 : 110);
+                int max_h = split_dashboard
+                                ? std::max(5, cur_ts.rows - dash_h - 10)
+                                : std::max(6, cur_ts.rows - 11);
                 int w = max_w;
                 int h = static_cast<int>(std::round((w / ratio) / 2.0));
                 if (h > max_h) {
@@ -959,26 +1198,36 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
                     w = std::min(max_w, static_cast<int>(std::round(h * 2.0 * ratio)));
                 }
                 art_w = std::max(12, w);
-                art = render_halfblock_image(item.preview_image_url(), art_w, std::max(6, h));
+                art = render_halfblock_image(item.preview_image_url(), art_w, std::max(5, h));
             }
         }
+
+        TrackInfoSnapshot tinfo = g_track_info.get_snapshot(item.url());
+        double eff_total = (total_sec > 1.0) ? total_sec : tinfo.metrics.duration_sec;
+        int cur_lyric_idx = get_active_lyric_index(tinfo.lyrics, cur_sec, eff_total, lyrics_offset_sec);
+        bool info_dirty = g_track_info.dirty.exchange(false);
+        bool lyric_changed = split_dashboard && (cur_lyric_idx != last_lyric_idx);
 
         bool thumb_ready = ctx.queue_open && g_thumbs.dirty.exchange(false);
         bool dl_dirty = g_downloads.dirty.exchange(false);
         bool hud_now = hud.any_active(now);
+        bool toast_now = toast.active(now);
         bool osd_tick = hud_now &&
                         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_osd_draw_tp).count() >= 55;
 
-        if (force_redraw || thumb_ready || dl_dirty || sec != last_sec || size_changed || osd_tick ||
-            (was_hud_active && !hud_now)) {
+        if (force_redraw || info_dirty || lyric_changed || thumb_ready || dl_dirty ||
+            sec != last_sec || size_changed || osd_tick ||
+            (was_hud_active && !hud_now) || (was_toast_active && !toast_now)) {
             force_redraw = false;
             last_sec = sec;
+            last_lyric_idx = cur_lyric_idx;
             last_osd_draw_tp = now;
             was_hud_active = hud_now;
+            was_toast_active = toast_now;
 
             std::string dl_badge = g_downloads.status_badge();
             std::string ui;
-            ui.reserve(32768);
+            ui.reserve(49152);
             ui.append("\x1b[?2026h\x1b[2J\x1b[H");
 
             ui.append("\x1b[48;2;20;18;32m\x1b[38;2;255;85;165m\x1b[1m  ♫ YT-CPP // AUDIO + COVER MODE  ");
@@ -986,6 +1235,7 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
             if (!dl_badge.empty()) ui.append("\x1b[38;2;0;240;195m" + dl_badge + "  ");
             ui.append("\x1b[0m\x1b[48;2;20;18;32m\x1b[K\x1b[0m\n\n");
 
+            int art_rows_drawn = 0;
             if (!art.empty() && cur_ts.cols >= art_w + 4 && cur_ts.rows >= static_cast<int>(art.size()) + 9) {
                 int pad = std::max(2, (cur_ts.cols - art_w) / 2);
                 std::string sp(pad, ' ');
@@ -993,39 +1243,76 @@ PlayResult play_audio_cover(const AuthConfig& auth, PlaybackContext& ctx) {
                     ui.append(sp);
                     ui.append(line);
                     ui.push_back('\n');
+                    art_rows_drawn++;
                 }
                 ui.push_back('\n');
             }
 
-            std::string title_line = utf8_truncate(item.title, std::max(20, cur_ts.cols - 8));
-            std::string sub_line = utf8_truncate(item.channel, std::max(20, cur_ts.cols - 20)) +
-                                   "  •  " + format_mmss(sec) + " / " + item.duration;
+            // Classic minimal header restored directly beneath cover art: Title, Artist/Time, Visualizer.
+            std::string disp_title = !tinfo.metrics.track.empty() ? tinfo.metrics.track : item.title;
+            std::string disp_artist = !tinfo.metrics.artist.empty() ? tinfo.metrics.artist : item.channel;
+            std::string title_line = utf8_truncate(disp_title, std::max(20, cur_ts.cols - 8));
+            std::string sub_line = utf8_truncate(disp_artist, std::max(20, cur_ts.cols - 22)) +
+                                   "  •  " + format_mmss(sec) + " / " +
+                                   (eff_total > 1.0 ? format_mmss(static_cast<int>(eff_total)) : item.duration);
 
             ui.append("  \x1b[38;2;255;255;255m\x1b[1m" + title_line + "\x1b[0m\n");
-            ui.append("  \x1b[38;2;0;229;255m" + sub_line + "\x1b[0m\n\n");
+            ui.append("  \x1b[38;2;0;229;255m" + sub_line + "\x1b[0m\n");
 
             const char* bars[] = {"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
             ui.append(is_paused ? "  \x1b[38;2;255;200;75m" : "  \x1b[38;2;255;95;175m");
-            for (int b = 0; b < 28; ++b) {
-                int h = (g_muted.load() || is_paused) ? 0 : ((sec * 5 + b * 3 + (b % 2) * 2) % 8);
-                ui.append(bars[h]);
+            int nbars = std::min(28, std::max(8, (cur_ts.cols - 6) / 2));
+            for (int b = 0; b < nbars; ++b) {
+                int bh = (g_muted.load() || is_paused) ? 0 : ((sec * 5 + b * 3 + (b % 2) * 2) % 8);
+                ui.append(bars[bh]);
                 ui.push_back(' ');
             }
             ui.append("\x1b[0m\n");
+
+            if (split_dashboard) {
+                int header_end_row = 3 + art_rows_drawn + 4;
+                int dash_y = std::max(header_end_row + 1, cur_ts.rows - dash_h - 1);
+                int avail_h = (cur_ts.rows - 1) - dash_y;
+                if (avail_h >= 7) {
+                    int gap = 2;
+                    int total_w = cur_ts.cols - 4;
+                    int left_w = std::max(28, (total_w - gap) * 34 / 100);
+                    int right_w = std::max(30, total_w - gap - left_w);
+                    int left_x = 3;
+                    int right_x = left_x + left_w + gap;
+
+                    draw_metrics_panel(ui, left_x, dash_y, left_w, avail_h,
+                                       item, tinfo.metrics, tinfo.meta_loading);
+                    draw_lyrics_panel(ui, right_x, dash_y, right_w, avail_h,
+                                      tinfo.lyrics, tinfo.lyrics_loading,
+                                      cur_sec, eff_total, lyrics_offset_sec);
+                }
+            }
 
             if (ctx.queue_open) {
                 draw_queue_overlay(ui, cur_ts.cols, std::max(10, cur_ts.rows - 1), ctx, qstate, true);
             }
             if (hud_now) {
                 draw_playback_osd(ui, cur_ts.cols, std::max(10, cur_ts.rows - 1),
-                                  hud, cur_sec, total_sec, pending_seek_delta, now, is_paused);
+                                  hud, cur_sec, eff_total, pending_seek_delta, now, is_paused);
             }
             if (dl_ui.open) {
                 draw_download_panel(ui, cur_ts.cols, std::max(10, cur_ts.rows - 1), dl_ui);
             }
+            if (info_ui.open) {
+                TrackInfoSnapshot snap = g_track_info.get_snapshot(info_ui.target.url());
+                draw_info_overlay(ui, cur_ts.cols, std::max(10, cur_ts.rows - 1),
+                                  info_ui, snap.metrics, snap.meta_loading);
+            }
+            if (addq_ui.open) {
+                draw_add_to_queue_overlay(ui, cur_ts.cols, std::max(10, cur_ts.rows - 1), addq_ui);
+            }
+            if (toast_now) {
+                draw_toast(ui, cur_ts.cols, toast, now);
+            }
 
             ui.append("\x1b[" + std::to_string(cur_ts.rows) + ";1H");
-            ui.append("\x1b[48;2;18;20;28m\x1b[38;2;150;165;190m  [Space] Pause   [V] Video   [D] Download   [L] Queue   [←/→] ±5s   [↑/↓] Vol   [Q] List\x1b[K\x1b[0m\x1b[?2026l");
+            ui.append("\x1b[48;2;18;20;28m\x1b[38;2;150;165;190m  [Space] Pause  [V] Video  [I] Info  [O] +Queue  [G] Radio  [L] Queue  [D] DL  [[/]] Sync  [Q] List\x1b[K\x1b[0m\x1b[?2026l");
 
             std::fwrite(ui.data(), 1, ui.size(), stdout);
             std::fflush(stdout);

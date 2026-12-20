@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(yt-cpp VERSION 0.3.0 LANGUAGES CXX)
+project(yt-cpp VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,8 +24,10 @@ add_executable(yt-cpp
     src/downloader.cpp
     src/input_hud.cpp
     src/json_cookies.cpp
+    src/lyrics_info.cpp
     src/main.cpp
     src/net_cdp.cpp
+    src/overlays.cpp
     src/player.cpp
     src/prefetch.cpp
     src/process.cpp
@@ -57,4 +59,5 @@ target_link_libraries(yt-cpp PRIVATE
     gdi32
     winmm
     bcrypt
+    shell32
 )

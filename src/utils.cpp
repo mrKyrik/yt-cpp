@@ -98,10 +98,15 @@ std::vector<std::string> utf8_wrap(const std::string& s, size_t width, size_t ma
         if (c >= 0x20 || len > 1) {
             if (cur_len >= width) {
                 if (lines.size() + 1 >= max_lines) {
-                    if (cur.size() > 3) {
-                        lines.push_back(utf8_truncate(cur, width - 3) + "...");
+                    if (width > 3) {
+                        lines.push_back(utf8_truncate(cur, width - 3));
+                        // utf8_truncate appends "..." when truncating, so only add if it didn't.
+                        if (lines.back().size() < 3 ||
+                            lines.back().compare(lines.back().size() - 3, 3, "...") != 0) {
+                            lines.back().append("...");
+                        }
                     } else {
-                        lines.push_back(cur);
+                        lines.push_back(utf8_truncate(cur, width));
                     }
                     return lines;
                 }

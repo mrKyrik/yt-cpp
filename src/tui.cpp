@@ -24,6 +24,8 @@ int read_key_timeout(int timeout_ms) {
                 if (ext == 80) return 1002; // DOWN
                 if (ext == 75) return 1003; // LEFT
                 if (ext == 77) return 1004; // RIGHT
+                if (ext == 73) return 1005; // PGUP
+                if (ext == 81) return 1006; // PGDN
                 return 0;
             }
             return ch;
@@ -290,7 +292,7 @@ void draw_preview_panel(std::string& ui, const VideoItem& item, int start_row, i
         if (item.is_playlist) {
             ui.append("\x1b[38;2;140;155;175m" + utf8_truncate("[Enter] Open List   [Backspace] Back", inner_w) + "\x1b[0m");
         } else {
-            ui.append("\x1b[38;2;140;155;175m" + utf8_truncate("[Enter] Video  [A] Audio  [G] Radio", inner_w) + "\x1b[0m");
+            ui.append("\x1b[38;2;140;155;175m" + utf8_truncate("[Enter] Video [A] Audio [I] Info [G] Radio", inner_w) + "\x1b[0m");
         }
     }
 }
@@ -303,9 +305,9 @@ DWORD WINAPI async_feed_proc(LPVOID param) {
     if (st->kind == 0) {
         st->result = fetch_music_mix_feed(st->auth, st->seed_offset, st->err);
     } else if (st->kind == 2) {
-        st->result = fetch_videos(st->auth, st->target, st->fallback, 30, true, st->err);
+        st->result = fetch_videos(st->auth, st->target, st->fallback, st->limit, true, st->err);
     } else {
-        st->result = fetch_videos(st->auth, st->target, st->fallback, 30, false, st->err);
+        st->result = fetch_videos(st->auth, st->target, st->fallback, st->limit, false, st->err);
     }
     st->done = true;
     return 0;

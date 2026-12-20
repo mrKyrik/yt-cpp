@@ -62,16 +62,17 @@ bool PersistentYtDlpWorker::ensure_started() {
         "    opts.update(parse_extra(req.get('extra_args',[])))\n"
         "    opts.update(parse_auth(req.get('auth_flag','')))\n"
         "    if op=='fetch':\n"
-        "      lim=req.get('limit',25)\n"
+        "      lim=req.get('limit',0)\n"
         "      opts['extract_flat']='in_playlist'\n"
         "      opts['noplaylist']=False\n"
-        "      opts['playlistend']=lim\n"
+        "      if lim and lim>0: opts['playlistend']=lim\n"
         "      with yt_dlp.YoutubeDL(opts) as ydl:\n"
         "        ydl.save_cookies=lambda: None\n"
         "        info=ydl.extract_info(req['target'], download=False)\n"
         "      entries=(info.get('entries') if isinstance(info,dict) else None) or []\n"
         "      out=[]\n"
-        "      for e in itertools.islice(entries, lim):\n"
+        "      it=itertools.islice(entries, lim) if (lim and lim>0) else entries\n"
+        "      for e in it:\n"
         "        if not e or not e.get('id'): continue\n"
         "        th=e.get('thumbnail') or ''\n"
         "        if not th and e.get('thumbnails'): th=e['thumbnails'][-1].get('url','')\n"
@@ -88,19 +89,59 @@ bool PersistentYtDlpWorker::ensure_started() {
         "      if isinstance(info,dict):\n"
         "        th=info.get('thumbnail') or ''\n"
         "        if not th and info.get('thumbnails'): th=info['thumbnails'][-1].get('url','')\n"
+        "        desc=str(info.get('description') or '').replace('\\r','').strip()\n"
+        "        if len(desc)>4000: desc=desc[:4000]\n"
+        "        tgs=info.get('tags') or []\n"
+        "        tgs_str=', '.join(str(t) for t in tgs[:12])\n"
+        "        ch_url=str(info.get('channel_url') or info.get('uploader_url') or '')\n"
         "        item={\n"
         "          'ok':True,\n"
         "          'id':str(info.get('id') or ''),\n"
         "          'title':str(info.get('title') or req['url']),\n"
         "          'channel':str(info.get('channel') or info.get('uploader') or info.get('extractor') or 'Media'),\n"
+        "          'channel_url':ch_url,\n"
         "          'duration':fmt_dur(info),\n"
+        "          'duration_sec':int(info.get('duration') or 0),\n"
         "          'thumbnail':str(th),\n"
         "          'webpage_url':str(info.get('webpage_url') or req['url']),\n"
-        "          'extractor':str(info.get('extractor_key') or '')\n"
+        "          'extractor':str(info.get('extractor_key') or ''),\n"
+        "          'album':str(info.get('album') or ''),\n"
+        "          'artist':str(info.get('artist') or ''),\n"
+        "          'track':str(info.get('track') or ''),\n"
+        "          'view_count':str(info.get('view_count') if info.get('view_count') is not None else ''),\n"
+        "          'like_count':str(info.get('like_count') if info.get('like_count') is not None else ''),\n"
+        "          'comment_count':str(info.get('comment_count') if info.get('comment_count') is not None else ''),\n"
+        "          'sub_count':str(info.get('channel_follower_count') if info.get('channel_follower_count') is not None else ''),\n"
+        "          'upload_date':str(info.get('upload_date') or ''),\n"
+        "          'release_year':str(info.get('release_year') or ''),\n"
+        "          'tags':tgs_str,\n"
+        "          'description':desc\n"
         "        }\n"
         "        print(json.dumps(item,ensure_ascii=False),flush=True)\n"
         "      else:\n"
         "        print(json.dumps({'ok':False,'err':log.last or 'Could not extract metadata'},ensure_ascii=False),flush=True)\n"
+        "    elif op=='subs':\n"
+        "      opts['noplaylist']=True\n"
+        "      with yt_dlp.YoutubeDL(opts) as ydl:\n"
+        "        ydl.save_cookies=lambda: None\n"
+        "        info=ydl.extract_info(req['url'], download=False)\n"
+        "      found_url=''; found_ext=''\n"
+        "      if isinstance(info,dict):\n"
+        "        lang=(info.get('language') or '').split('-')[0].lower()\n"
+        "        pref=[lang,'en','tr'] if lang else ['en','tr']\n"
+        "        for src in (info.get('subtitles') or {}, info.get('automatic_captions') or {}):\n"
+        "          if found_url: break\n"
+        "          keys=list(pref)+[k for k in src.keys() if k not in pref]\n"
+        "          for k in keys:\n"
+        "            if k not in src: continue\n"
+        "            fmts=src[k] or []\n"
+        "            for want in ('vtt','srt'):\n"
+        "              for f in fmts:\n"
+        "                if f.get('ext')==want and f.get('url'):\n"
+        "                  found_url=f['url']; found_ext=want; break\n"
+        "              if found_url: break\n"
+        "            if found_url: break\n"
+        "      print(json.dumps({'ok':bool(found_url),'url':found_url,'ext':found_ext},ensure_ascii=False),flush=True)\n"
         "    elif op=='resolve':\n"
         "      ao=req.get('audio_only',False)\n"
         "      opts['noplaylist']=True\n"
@@ -203,6 +244,27 @@ std::string PersistentYtDlpWorker::meta_raw(const std::string& auth_flag, const 
                       "\",\"url\":\"" + json_escape(url) +
                       "\",\"extra_args\":" + build_extra_args_json() + "}";
     return send_and_recv(req);
+}
+
+std::string PersistentYtDlpWorker::subs_raw(const std::string& auth_flag, const std::string& url) {
+    std::string req = "{\"op\":\"subs\",\"auth_flag\":\"" + json_escape(auth_flag) +
+                      "\",\"url\":\"" + json_escape(url) +
+                      "\",\"extra_args\":" + build_extra_args_json() + "}";
+    return send_and_recv(req);
+}
+
+bool fetch_subtitle_url(const AuthConfig& auth, const std::string& url,
+                        std::string& out_sub_url, std::string& out_ext) {
+    out_sub_url.clear();
+    out_ext.clear();
+    if (is_direct_media_url(url)) return false;
+    std::string resp = g_ytdlp.subs_raw(auth.ytdlp_flag, url);
+    if (resp.find("\"ok\":true") == std::string::npos && resp.find("\"ok\": true") == std::string::npos) {
+        return false;
+    }
+    out_sub_url = extract_json_field_str(resp, "url");
+    out_ext = extract_json_field_str(resp, "ext");
+    return !out_sub_url.empty();
 }
 
 std::string PersistentYtDlpWorker::resolve_raw(const std::string& auth_flag, const std::string& url, bool audio_only,
@@ -359,9 +421,9 @@ std::vector<VideoItem> fetch_music_mix_feed(const AuthConfig& auth, int seed_off
         return fetch_videos(auth, "ytsearch25:official music audio", "", 25, false, err_msg);
     }
 
-    // 1. Fetch Liked Music (LM) and user playlists in parallel.
-    ParallelFetchTask liked_task{&auth, "https://music.youtube.com/playlist?list=LM", 20, {}, ""};
-    ParallelFetchTask pl_task{&auth, "https://www.youtube.com/feed/playlists", 12, {}, ""};
+    // 1. Fetch Liked Music (LM) and user playlists in parallel (higher limits for full lists).
+    ParallelFetchTask liked_task{&auth, "https://music.youtube.com/playlist?list=LM", 100, {}, ""};
+    ParallelFetchTask pl_task{&auth, "https://www.youtube.com/feed/playlists", 50, {}, ""};
 
     HANDLE th1 = CreateThread(nullptr, 0, parallel_fetch_proc, &liked_task, 0, nullptr);
     HANDLE th2 = CreateThread(nullptr, 0, parallel_fetch_proc, &pl_task, 0, nullptr);

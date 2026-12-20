@@ -20,6 +20,7 @@ struct AsyncFeedState {
     std::string target;
     std::string fallback;
     int seed_offset = 0;
+    int limit = 500;
     std::vector<VideoItem> result;
     std::string err;
     std::atomic<bool> done{false};

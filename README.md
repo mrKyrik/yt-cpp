@@ -166,6 +166,7 @@ yt-cpp -u
 | `Enter` | Play video (or open playlist) |
 | `A` | Play audio + cover art mode |
 | `D` | Open download panel |
+| `I` | Open scrollable Info pop-up (full description, Channel/Album jump, Radio, Browser) |
 | `G` / `4` | Start radio from selected item |
 | `1` – `3` | Switch feed tabs |
 | `/` / `5` | Search YouTube / YouTube Music |
@@ -183,10 +184,13 @@ yt-cpp -u
 | `M` | Mute / Unmute |
 | `V` | Toggle Video ↔ Audio+Cover mode (keeps timestamp) |
 | `N` / `P` | Next / Previous track in queue |
-| `G` | Start radio from current track |
-| `L` | Toggle interactive Queue overlay |
+| `G` | Load seamless radio into upcoming queue (without stopping playback) |
+| `O` | Add any URL/ID or search result to queue (`Play Next` or `Append`) |
+| `I` | Open scrollable Info pop-up (full description, Channel/Album jump, Browser) |
+| `[` / `]` | Adjust synced lyrics offset `-0.5s` / `+0.5s` (Audio mode) |
+| `L` | Toggle interactive Queue overlay (`+` inside Queue also adds a track) |
 | `D` | Toggle Download panel |
-| `Tab` / `I` | Show playback timeline OSD |
+| `Tab` | Show playback timeline OSD |
 | `Q` / `ESC` | Stop playback and return to list |
 
 ---
@@ -244,6 +248,8 @@ yt-cpp/
     ├── prefetch.hpp/.cpp         # Background +1/+2 prefetch and 5s PCM/first-frame RAM cache
     ├── audio.hpp/.cpp            # Duration parser, dynamic libmpv loader, waveOut PCM player
     ├── input_hud.hpp/.cpp        # Input polling, adaptive 3-tier OSD, animated loading screen
+    ├── lyrics_info.hpp/.cpp      # LRCLIB + YT Captions lyrics engine & minimal metrics card
+    ├── overlays.hpp/.cpp         # Scrollable [I] Info overlay, Add-to-Queue pop-up, toast banners
     ├── queue.hpp/.cpp            # PlaybackContext, QueueUiState, interactive queue overlay
     ├── downloader.hpp/.cpp       # Download presets, background worker, CLI --now mode, panel UI
     ├── player.hpp/.cpp           # TrueColor silhouette video player and audio+cover player

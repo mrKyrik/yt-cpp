@@ -21,6 +21,9 @@ public:
 
 extern WinHttpPool g_http;
 
+bool http_get_text(const std::string& url, const wchar_t* extra_headers,
+                   std::string& out_body, DWORD* out_status = nullptr);
+
 bool wic_decode_and_scale_rgb(const std::vector<uint8_t>& encoded, int dst_w, int dst_h,
                               std::vector<uint8_t>& out_rgb);
 

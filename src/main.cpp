@@ -4,6 +4,8 @@
 #include "cli_updater.hpp"
 #include "downloader.hpp"
 #include "input_hud.hpp"
+#include "lyrics_info.hpp"
+#include "overlays.hpp"
 #include "player.hpp"
 #include "prefetch.hpp"
 #include "process.hpp"
@@ -255,6 +257,7 @@ int main(int argc, char* argv[]) {
 
     g_http.init();
     g_thumbs.init();
+    g_track_info.init();
     g_prefetch.init();
     g_downloads.init();
 
@@ -265,6 +268,7 @@ int main(int argc, char* argv[]) {
         g_downloads.shutdown();
         g_cookie_refresher.shutdown();
         g_prefetch.shutdown();
+        g_track_info.shutdown();
         g_thumbs.shutdown();
         g_ytdlp.shutdown();
         g_http.shutdown();
@@ -302,15 +306,124 @@ int main(int argc, char* argv[]) {
         std::vector<VideoItem> single_queue{item};
         int q_idx = 0;
         bool audio_only = cli.audio_only || music_mode;
-        PlaybackContext ctx{single_queue, q_idx, -1, false, 0.0, false};
+        PlaybackContext ctx{single_queue, q_idx, -1, false, 0.0, false, "", ""};
 
+        std::string jump_target;
+        std::string jump_label;
         while (g_running) {
             PlayResult res = audio_only ? play_audio_cover(auth, ctx) : play_video(auth, ctx, 30);
             if (res == PlayResult::ToggleMode) {
                 audio_only = !audio_only;
                 continue;
             }
+            if ((res == PlayResult::OpenChannel || res == PlayResult::OpenAlbum) && !ctx.nav_target.empty()) {
+                jump_target = ctx.nav_target;
+                jump_label = ctx.nav_label;
+            }
             break;
+        }
+        if (jump_target.empty()) {
+            cleanup_all();
+            return 0;
+        }
+        // Transition cleanly into the interactive browser for the chosen Channel / Album.
+        std::vector<VideoItem> nav_videos;
+        std::string nav_err;
+        int nav_sel = 0;
+        int nav_scroll = 0;
+        bool nav_reload = true;
+        bool nav_redraw = true;
+        DownloadUiState nav_dl;
+        InfoOverlayState nav_info;
+        while (g_running) {
+            if (nav_reload) {
+                auto st = std::make_shared<AsyncFeedState>();
+                st->auth = auth; st->kind = 1; st->target = jump_target; st->limit = 500;
+                auto* hp = new std::shared_ptr<AsyncFeedState>(st);
+                HANDLE th = CreateThread(nullptr, 0, async_feed_proc, hp, 0, nullptr);
+                auto ltp = std::chrono::steady_clock::now();
+                if (th) {
+                    while (g_running && !st->done.load()) {
+                        draw_animated_loader("LOADING FEED", jump_label, "Account: " + auth.label, "Fetching items via yt-dlp...", music_mode, ltp);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+                    }
+                    CloseHandle(th);
+                    nav_videos = std::move(st->result);
+                    nav_err = st->err;
+                } else {
+                    delete hp;
+                    nav_videos = fetch_videos(auth, jump_target, "", 500, false, nav_err);
+                }
+                nav_sel = 0; nav_scroll = 0; nav_reload = false; nav_redraw = true;
+            }
+            if (g_thumbs.dirty.exchange(false) || g_downloads.dirty.exchange(false) || g_track_info.dirty.exchange(false)) nav_redraw = true;
+            if (nav_redraw) {
+                nav_redraw = false;
+                TermSize ts = get_term_size();
+                int list_rows = std::max(5, ts.rows - 6);
+                if (nav_sel < nav_scroll) nav_scroll = nav_sel;
+                if (nav_sel >= nav_scroll + list_rows) nav_scroll = nav_sel - list_rows + 1;
+                std::string ui;
+                ui.reserve(32768);
+                ui.append("\x1b[?2026h\x1b[2J\x1b[H");
+                ui.append("\x1b[48;2;16;20;30m\x1b[38;2;0;229;255m\x1b[1m  " + utf8_truncate(jump_label, ts.cols - 12) + " (" + std::to_string(nav_videos.size()) + ")\x1b[K\x1b[0m\n\n");
+                int end_i = std::min<int>(static_cast<int>(nav_videos.size()), nav_scroll + list_rows);
+                for (int i = nav_scroll; i < end_i; ++i) {
+                    const auto& v = nav_videos[i];
+                    if (i == nav_sel) ui.append("  \x1b[48;2;28;38;58m\x1b[38;2;0;229;255m\x1b[1m▌ " + utf8_truncate(v.title, std::max(14, ts.cols - 18)) + " [" + v.duration + "]\x1b[K\x1b[0m\n");
+                    else ui.append("    \x1b[38;2;210;218;230m" + utf8_truncate(v.title, std::max(14, ts.cols - 18)) + " \x1b[38;2;120;132;154m[" + v.duration + "]\x1b[0m\n");
+                }
+                if (nav_dl.open) draw_download_panel(ui, ts.cols, ts.rows - 2, nav_dl);
+                if (nav_info.open) {
+                    auto snap = g_track_info.get_snapshot(nav_info.target.url());
+                    draw_info_overlay(ui, ts.cols, ts.rows - 2, nav_info, snap.metrics, snap.meta_loading);
+                }
+                ui.append("\x1b[" + std::to_string(ts.rows - 1) + ";1H\x1b[38;2;135;148;172m  [↑/↓] Select [Enter] Play [A] Audio [I] Info [D] Download [Q] Quit\x1b[K\x1b[0m\x1b[?2026l");
+                std::fwrite(ui.data(), 1, ui.size(), stdout);
+                std::fflush(stdout);
+            }
+            int k = read_key_timeout(45);
+            if (k == -1) continue;
+            if (nav_info.open) {
+                auto snap = g_track_info.get_snapshot(nav_info.target.url());
+                std::string nt, nl;
+                InfoOverlayCmd c = nav_info.handle_key(k, snap.metrics, nt, nl);
+                if (c == InfoOverlayCmd::OpenChannel || c == InfoOverlayCmd::OpenAlbum) { jump_target = nt; jump_label = nl; nav_reload = true; }
+                else if (c == InfoOverlayCmd::Download) nav_dl.open_for(nav_info.target, audio_only);
+                nav_redraw = true; continue;
+            }
+            if (nav_dl.open) {
+                int n = static_cast<int>(get_download_presets().size());
+                if (k == 27 || k == 'd' || k == 'D' || k == 'q' || k == 'Q') nav_dl.open = false;
+                else if (k == 1001 || k == 'w' || k == 'W') nav_dl.selected_preset = (nav_dl.selected_preset - 1 + n) % n;
+                else if (k == 1002 || k == 's' || k == 'S') nav_dl.selected_preset = (nav_dl.selected_preset + 1) % n;
+                else if (k == 13) g_downloads.enqueue(auth, nav_dl.target, nav_dl.selected_preset);
+                nav_redraw = true; continue;
+            }
+            if (k == 'q' || k == 'Q' || k == 27) break;
+            if ((k == 1001 || k == 'w' || k == 'W') && !nav_videos.empty()) { nav_sel = (nav_sel - 1 + static_cast<int>(nav_videos.size())) % static_cast<int>(nav_videos.size()); nav_redraw = true; }
+            else if ((k == 1002 || k == 's' || k == 'S') && !nav_videos.empty()) { nav_sel = (nav_sel + 1) % static_cast<int>(nav_videos.size()); nav_redraw = true; }
+            else if ((k == 'i' || k == 'I') && !nav_videos.empty() && !nav_videos[nav_sel].is_playlist) { nav_info.open_for(nav_videos[nav_sel], auth); nav_redraw = true; }
+            else if ((k == 'd' || k == 'D') && !nav_videos.empty() && !nav_videos[nav_sel].is_playlist) { nav_dl.open_for(nav_videos[nav_sel], audio_only); nav_redraw = true; }
+            else if ((k == 13 || k == 'a' || k == 'A') && !nav_videos.empty()) {
+                if (nav_videos[nav_sel].is_playlist) { jump_target = nav_videos[nav_sel].url(); jump_label = nav_videos[nav_sel].title; nav_reload = true; }
+                else {
+                    std::vector<VideoItem> pq; int qi = 0;
+                    for (int i = 0; i < static_cast<int>(nav_videos.size()); ++i) { if (nav_videos[i].is_playlist) continue; if (i == nav_sel) qi = static_cast<int>(pq.size()); pq.push_back(nav_videos[i]); }
+                    PlaybackContext pctx{pq, qi, -1, false, 0.0, false, "", ""};
+                    bool ao = (k == 'a' || k == 'A') ? true : audio_only;
+                    while (g_running && qi >= 0 && qi < static_cast<int>(pq.size())) {
+                        PlayResult pr = ao ? play_audio_cover(auth, pctx) : play_video(auth, pctx, 30);
+                        if (pr == PlayResult::ToggleMode) { ao = !ao; continue; }
+                        if (pr == PlayResult::JumpTo && pctx.jump_to_idx >= 0 && pctx.jump_to_idx < static_cast<int>(pq.size())) { qi = pctx.jump_to_idx; pctx.jump_to_idx = -1; continue; }
+                        if (pr == PlayResult::Next || pr == PlayResult::Finished) { qi++; continue; }
+                        if (pr == PlayResult::Prev) { qi = std::max(0, qi - 1); continue; }
+                        if ((pr == PlayResult::OpenChannel || pr == PlayResult::OpenAlbum) && !pctx.nav_target.empty()) { jump_target = pctx.nav_target; jump_label = pctx.nav_label; nav_reload = true; }
+                        break;
+                    }
+                    nav_redraw = true;
+                }
+            }
         }
         cleanup_all();
         return 0;
@@ -416,6 +529,7 @@ int main(int argc, char* argv[]) {
         bool need_redraw = true;
         bool back_to_login = false;
         DownloadUiState main_dl_ui;
+        InfoOverlayState main_info_ui;
         TermSize last_ts = get_term_size();
 
         auto launch_radio_from = [&](const VideoItem& seed) {
@@ -447,7 +561,7 @@ int main(int argc, char* argv[]) {
             if (play_queue.empty()) return;
 
             g_prefetch.clear_pending();
-            PlaybackContext ctx{play_queue, q_idx, -1, false, 0.0, false};
+            PlaybackContext ctx{play_queue, q_idx, -1, false, 0.0, false, "", ""};
 
             while (g_running && !play_queue.empty() &&
                    q_idx >= 0 && q_idx < static_cast<int>(play_queue.size())) {
@@ -483,6 +597,19 @@ int main(int argc, char* argv[]) {
                         launch_radio_from(play_queue[q_idx]);
                     }
                     break;
+                } else if ((res == PlayResult::OpenChannel || res == PlayResult::OpenAlbum) && !ctx.nav_target.empty()) {
+                    has_prev_feed = true;
+                    prev_kind = current_kind;
+                    prev_target = current_target;
+                    prev_fallback = fallback_target;
+                    prev_feed_name = current_feed_name;
+                    prev_tab = active_tab;
+                    current_kind = FeedKind::Standard;
+                    current_target = ctx.nav_target;
+                    fallback_target.clear();
+                    current_feed_name = utf8_truncate(ctx.nav_label, 28);
+                    need_reload = true;
+                    break;
                 }
             }
 
@@ -508,6 +635,7 @@ int main(int argc, char* argv[]) {
                 st->target = current_target;
                 st->fallback = fallback_target;
                 st->seed_offset = mix_seed_offset;
+                st->limit = (current_target.rfind("ytsearch", 0) == 0) ? 30 : 500;
 
                 auto* heap_ptr = new std::shared_ptr<AsyncFeedState>(st);
                 HANDLE th = CreateThread(nullptr, 0, async_feed_proc, heap_ptr, 0, nullptr);
@@ -527,8 +655,8 @@ int main(int argc, char* argv[]) {
                 } else {
                     delete heap_ptr;
                     if (current_kind == FeedKind::MusicMix) videos = fetch_music_mix_feed(auth, mix_seed_offset, status_msg);
-                    else if (current_kind == FeedKind::UserPlaylists) videos = fetch_videos(auth, current_target, fallback_target, 30, true, status_msg);
-                    else videos = fetch_videos(auth, current_target, fallback_target, 30, false, status_msg);
+                    else if (current_kind == FeedKind::UserPlaylists) videos = fetch_videos(auth, current_target, fallback_target, st->limit, true, status_msg);
+                    else videos = fetch_videos(auth, current_target, fallback_target, st->limit, false, status_msg);
                 }
 
                 selected = 0;
@@ -542,7 +670,7 @@ int main(int argc, char* argv[]) {
                 last_ts = ts;
                 need_redraw = true;
             }
-            if (g_thumbs.dirty.exchange(false) || g_downloads.dirty.exchange(false)) {
+            if (g_thumbs.dirty.exchange(false) || g_downloads.dirty.exchange(false) || g_track_info.dirty.exchange(false)) {
                 need_redraw = true;
             }
 
@@ -663,15 +791,19 @@ int main(int argc, char* argv[]) {
                 if (main_dl_ui.open) {
                     draw_download_panel(ui, ts.cols, ts.rows - 2, main_dl_ui);
                 }
+                if (main_info_ui.open) {
+                    auto snap = g_track_info.get_snapshot(main_info_ui.target.url());
+                    draw_info_overlay(ui, ts.cols, ts.rows - 2, main_info_ui, snap.metrics, snap.meta_loading);
+                }
 
                 ui.append("\x1b[" + std::to_string(ts.rows - 2) + ";1H");
                 ui.append("  \x1b[38;2;65;75;95m" + repeat_str("─", std::max(20, ts.cols - 4)) + "\x1b[0m\n");
                 std::string back_hint = has_prev_feed ? " [Backspace] Back" : "";
                 std::string footer =
-                    "  " + accent_fg + utf8_truncate(current_feed_name, 28) +
+                    "  " + accent_fg + utf8_truncate(current_feed_name, 26) +
                     "\x1b[38;2;130;140;160m (" + std::to_string(videos.size()) + ")  "
-                    "[↑/↓] Select [Enter] Play [A] Audio [D] Download [G] Radio [/] Search [R] Refresh" +
-                    back_hint + " [L] Account [Q] Quit";
+                    "[↑/↓] Sel [Enter] Play [A] Audio [I] Info [D] DL [G] Radio [/] Search [R] Refresh" +
+                    back_hint + " [L] Acct [Q] Quit";
                 ui.append(footer + "\x1b[K\x1b[?2026l");
 
                 std::fwrite(ui.data(), 1, ui.size(), stdout);
@@ -680,6 +812,31 @@ int main(int argc, char* argv[]) {
 
             int key = read_key_timeout(45);
             if (key == -1) continue;
+
+            if (main_info_ui.open) {
+                auto snap = g_track_info.get_snapshot(main_info_ui.target.url());
+                std::string nav_t, nav_l;
+                InfoOverlayCmd cmd = main_info_ui.handle_key(key, snap.metrics, nav_t, nav_l);
+                if (cmd == InfoOverlayCmd::OpenChannel || cmd == InfoOverlayCmd::OpenAlbum) {
+                    has_prev_feed = true;
+                    prev_kind = current_kind;
+                    prev_target = current_target;
+                    prev_fallback = fallback_target;
+                    prev_feed_name = current_feed_name;
+                    prev_tab = active_tab;
+                    current_kind = FeedKind::Standard;
+                    current_target = nav_t;
+                    fallback_target.clear();
+                    current_feed_name = utf8_truncate(nav_l, 28);
+                    need_reload = true;
+                } else if (cmd == InfoOverlayCmd::StartRadio) {
+                    launch_radio_from(main_info_ui.target);
+                } else if (cmd == InfoOverlayCmd::Download) {
+                    main_dl_ui.open_for(main_info_ui.target, music_mode);
+                }
+                need_redraw = true;
+                continue;
+            }
 
             if (main_dl_ui.open) {
                 const int n = static_cast<int>(get_download_presets().size());
@@ -699,6 +856,11 @@ int main(int argc, char* argv[]) {
             if (key == 'q' || key == 'Q') {
                 app_running = false;
                 break;
+            } else if (key == 'i' || key == 'I') {
+                if (!videos.empty() && !videos[selected].is_playlist) {
+                    main_info_ui.open_for(videos[selected], auth);
+                    need_redraw = true;
+                }
             } else if (key == 'd' || key == 'D') {
                 if (!videos.empty() && !videos[selected].is_playlist) {
                     main_dl_ui.open_for(videos[selected], music_mode);

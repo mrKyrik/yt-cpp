@@ -21,11 +21,15 @@ public:
     void shutdown();
     std::string fetch_raw(const std::string& auth_flag, const std::string& target, int limit);
     std::string meta_raw(const std::string& auth_flag, const std::string& url);
+    std::string subs_raw(const std::string& auth_flag, const std::string& url);
     std::string resolve_raw(const std::string& auth_flag, const std::string& url, bool audio_only,
                             const std::string& client_json = "");
 };
 
 extern PersistentYtDlpWorker g_ytdlp;
+
+bool fetch_subtitle_url(const AuthConfig& auth, const std::string& url,
+                        std::string& out_sub_url, std::string& out_ext);
 
 std::vector<VideoItem> fetch_videos_single(const AuthConfig& auth, const std::string& target,
                                            int limit, std::string& err_msg);

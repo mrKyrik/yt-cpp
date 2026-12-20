@@ -12,6 +12,8 @@ struct PlaybackContext {
     bool queue_open = false;
     double resume_sec = 0.0;
     bool start_paused = false;
+    std::string nav_target;
+    std::string nav_label;
 };
 
 struct QueueUiState {

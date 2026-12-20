@@ -57,6 +57,16 @@ PlaybackAction poll_playback_action(bool queue_open, bool dl_open) {
             return PlaybackAction::StartRadio;
         } else if (ch == 'm' || ch == 'M') {
             return PlaybackAction::Mute;
+        } else if (ch == 'i' || ch == 'I') {
+            return PlaybackAction::ToggleInfo;
+        } else if (ch == 'o' || ch == 'O') {
+            return PlaybackAction::ToggleAddQueue;
+        } else if (ch == '[') {
+            return PlaybackAction::LyricsSyncBack;
+        } else if (ch == ']') {
+            return PlaybackAction::LyricsSyncFwd;
+        } else if (queue_open && ch == '+') {
+            return PlaybackAction::ToggleAddQueue;
         } else if (ch == '+' || ch == '=') {
             return PlaybackAction::VolUp;
         } else if (ch == '-' || ch == '_') {
@@ -67,7 +77,7 @@ PlaybackAction poll_playback_action(bool queue_open, bool dl_open) {
             if (ch == 't' || ch == 'T') return PlaybackAction::QueueMoveToggle;
             if (ch == 'x' || ch == 'X' || ch == 8) return PlaybackAction::QueueRemove;
             if (ch == 13) return PlaybackAction::QueueJump;
-        } else if (ch == '\t' || ch == 'i' || ch == 'I') {
+        } else if (ch == '\t') {
             return PlaybackAction::ShowHud;
         }
     }

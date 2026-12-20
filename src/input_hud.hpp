@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-enum class PlayResult { Finished, Stopped, Next, Prev, StartRadio, JumpTo, ToggleMode };
+enum class PlayResult { Finished, Stopped, Next, Prev, StartRadio, JumpTo, ToggleMode, OpenChannel, OpenAlbum };
 
 enum class PlaybackAction {
     None,
@@ -31,7 +31,11 @@ enum class PlaybackAction {
     ToggleDownload,
     DlUp,
     DlDown,
-    DlConfirm
+    DlConfirm,
+    ToggleInfo,
+    ToggleAddQueue,
+    LyricsSyncBack,
+    LyricsSyncFwd
 };
 
 PlaybackAction poll_playback_action(bool queue_open, bool dl_open = false);

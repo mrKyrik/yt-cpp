@@ -83,6 +83,85 @@ bool WinHttpPool::get_bytes(const std::string& url, std::vector<uint8_t>& out) {
     return ok;
 }
 
+bool http_get_text(const std::string& url, const wchar_t* extra_headers,
+                   std::string& out_body, DWORD* out_status) {
+    out_body.clear();
+    if (out_status) *out_status = 0;
+
+    HINTERNET hSession = WinHttpOpen(L"yt-cpp/0.3.0 (https://github.com/mrKyrik/yt-cpp)",
+                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return false;
+    WinHttpSetTimeouts(hSession, 4000, 5000, 6000, 8000);
+
+    std::wstring wurl = utf8_to_wide(url);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{}, path[2048]{}, extra[2048]{};
+    uc.lpszHostName = host; uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2047;
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    std::wstring full_path = std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) +
+                             std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    if (full_path.empty()) full_path = L"/";
+
+    HINTERNET hConn = WinHttpConnect(hSession, uc.lpszHostName, uc.nPort, 0);
+    if (!hConn) {
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", full_path.c_str(), nullptr,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) {
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    if (extra_headers) {
+        WinHttpAddRequestHeaders(hReq, extra_headers, static_cast<DWORD>(-1L),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+
+    bool ok = false;
+    if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD status = 0, slen = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+        if (out_status) *out_status = status;
+        if (status >= 200 && status < 300) {
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                if (out_body.size() + avail > 2 * 1024 * 1024) break;
+                size_t old_sz = out_body.size();
+                out_body.resize(old_sz + avail);
+                DWORD read_n = 0;
+                if (!WinHttpReadData(hReq, out_body.data() + old_sz, avail, &read_n) || read_n == 0) {
+                    out_body.resize(old_sz);
+                    break;
+                }
+                out_body.resize(old_sz + read_n);
+            }
+            ok = !out_body.empty();
+        }
+    }
+
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
 bool wic_decode_and_scale_rgb(const std::vector<uint8_t>& encoded, int dst_w, int dst_h,
                               std::vector<uint8_t>& out_rgb) {
     if (encoded.empty() || dst_w <= 0 || dst_h <= 0) return false;

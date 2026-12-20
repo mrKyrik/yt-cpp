@@ -180,8 +180,8 @@ void draw_queue_overlay(std::string& ui, int cols, int rows,
     ui.append(repeat_str("─", panel_w - 2) + "\x1b[0m");
 
     std::string cmd_help = qstate.move_mode
-                               ? "[↑/↓] Move   [T/Enter] Drop   [ESC] Close"
-                               : "[↑/↓] Nav [Enter] Jump [T] Move [X] Remove [L] Close";
+                               ? "[↑/↓] Move  [T/Enter] Drop  [ESC] Close"
+                               : "[↑/↓] Nav [Enter] Jump [+] Add [G] Radio [T] Move [X] Del [L] Close";
     goto_xy(footer_r, panel_x + 2);
     append_bg(ui, bgR, bgG, bgB);
     append_fg(ui, qstate.move_mode ? 255 : 135, qstate.move_mode ? 210 : 150, qstate.move_mode ? 95 : 175);
