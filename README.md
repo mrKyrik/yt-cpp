@@ -196,7 +196,7 @@ yt-cpp -u
 ### CMake + MSVC (Standalone Release Binary)
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DYT_CPP_STATIC_CRT=ON
+cmake -S . -B build -A x64 -DYT_CPP_STATIC_CRT=ON
 cmake --build build --config Release
 ```
 
