@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# Session data & credentials (never commit these!)
+yt_cpp_cookies.txt
+yt_cpp_cookies.txt.tmp
+yt_cpp_profile/
+yt_siluet_cookies.txt
+yt_siluet_cookies.txt.tmp
+yt_siluet_profile/
+cookies.txt
+
+# Downloaded media
+downloads/
+*.mp4
+*.mp3
+*.m4a
+*.flac
+*.webm
+
+# IDE / OS metadata
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+Desktop.ini
